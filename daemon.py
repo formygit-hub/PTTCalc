@@ -169,7 +169,7 @@ def paste_silently(text: str, cfg: dict) -> tuple[bool, str]:
 
 # ------------------------------------------------------------------ 热键
 def norm_key(key) -> str:
-    """pynput 键 -> 配置里的名字。左右修饰键统一，ctrl_r 单独保留。"""
+    """pynput 键 -> 配置里的名字；左右修饰键严格区分。"""
     try:
         ch = key.char
         if ch and ch.isprintable():
@@ -179,8 +179,11 @@ def norm_key(key) -> str:
     name = getattr(key, "name", None)
     if name:
         return {
-            "ctrl_l": "ctrl", "shift_l": "shift", "alt_l": "alt",
-            "cmd_l": "cmd", "win_l": "cmd",
+            "ctrl_l": "ctrl_l", "ctrl_r": "ctrl_r",
+            "shift_l": "shift_l", "shift_r": "shift_r",
+            "alt_l": "alt_l", "alt_r": "alt_r",
+            "cmd_l": "cmd_l", "cmd_r": "cmd_r",
+            "win_l": "cmd_l", "win_r": "cmd_r",
         }.get(name, name)
     return str(key).strip("'").lower()
 
@@ -207,6 +210,11 @@ class PTTHotkeys:
             self.bindings.append((self.ptt, None))
         if self.result_ptt and self.result_ptt != self.ptt:
             self.bindings.append((self.result_ptt, "result"))
+        # 裸修饰键兼容左右两侧；带 _l/_r 的只认对应侧
+        self._exit_variants = hold_hotkeys.expand_variants(self.exit) if self.exit else []
+        self._binding_variants = [
+            (hold_hotkeys.expand_variants(keys), mode) for keys, mode in self.bindings
+        ]
         self.pressed: set[str] = set()
         self.active = False
         self.active_binding: Optional[frozenset[str]] = None
@@ -216,21 +224,23 @@ class PTTHotkeys:
     def on_press(self, key):
         k = norm_key(key)
         self.pressed.add(k)
-        if self.exit and self.exit.issubset(self.pressed):
-            self.active = False
-            self.active_binding = None
-            self.active_mode = None
-            self.pressed.clear()
-            self.on_exit()
-            return
+        for variant in self._exit_variants:
+            if variant.issubset(self.pressed):
+                self.active = False
+                self.active_binding = None
+                self.active_mode = None
+                self.pressed.clear()
+                self.on_exit()
+                return
         if not self.active:
-            for keys, mode in self.bindings:
-                if keys.issubset(self.pressed):
-                    self.active = True
-                    self.active_binding = keys
-                    self.active_mode = mode
-                    self.on_start()
-                    break
+            for variants, mode in self._binding_variants:
+                for variant in variants:
+                    if variant.issubset(self.pressed):
+                        self.active = True
+                        self.active_binding = variant
+                        self.active_mode = mode
+                        self.on_start()
+                        return
 
     def on_release(self, key):
         k = norm_key(key)
@@ -574,21 +584,53 @@ def selftest(cfg: dict) -> int:
     good = c3 and c4 and c5 and events == ["start", "stop"] and not sent
     ok &= good
     print(f"  {'OK ' if good else 'FAIL'} 长按空格 -> 触发录音、不敲空格，events={events}")
-    # Alt + 逗号：热键为 Alt 时，短按组合完整放行，不触发录音
-    events.clear(); sent.clear()
-    hh_alt = hold_hotkeys.HoldHotkeys(lambda: events.append("start"),
+    # 右 Alt + , / . / / 三个专用组合：严格分左右、按住即触发、不打字
+    VK_LMENU, VK_RMENU = 0xA4, 0xA5
+    VK_COMMA, VK_PERIOD, VK_SLASH = 0xBC, 0xBE, 0xBF
+    VK_CTRL = 0x11  # Windows 按右 Alt(AltGr) 时会伴随产生左 Ctrl
+    events, sent = [], []
+    hh_alt = hold_hotkeys.HoldHotkeys(lambda: events.append(("start", hh_alt.active_mode)),
                                       lambda: events.append("stop"),
                                       lambda: events.append("exit"),
-                                      dict(cfg, hotkey="alt", result_hotkey="", exit_hotkey="",
-                                           hold_delay=0.15))
+                                      dict(cfg, hotkey="alt_r+,", result_hotkey="alt_r+.",
+                                           exit_hotkey="alt_r+/", hold_delay=0.15))
     hh_alt._send_key = lambda vk, scan, flags, up: sent.append((vk, up))
-    c6 = hh_alt.handle_key(VK_MENU, 0, False)
-    c7 = hh_alt.handle_key(VK_OEM_COMMA, 0, False)
-    c8 = hh_alt.handle_key(VK_OEM_COMMA, 0, True)
-    c9 = hh_alt.handle_key(VK_MENU, 0, True)
-    good = c6 and not c7 and not c8 and c9 and not events
+    # 左 Alt + 逗号：不触发，也不拦截（留给正常打字）
+    l1 = hh_alt.handle_key(VK_LMENU, 0, False)
+    l2 = hh_alt.handle_key(VK_COMMA, 0, False)
+    hh_alt.handle_key(VK_COMMA, 0, True)
+    hh_alt.handle_key(VK_LMENU, 0, True)
+    good = not l1 and not l2 and not events and not sent
     ok &= good
-    print(f"  {'OK ' if good else 'FAIL'} Alt+逗号短按 -> 组合放行、不录音，sent={sent}")
+    print(f"  {'OK ' if good else 'FAIL'} 左 Alt+逗号 -> 不触发、放行打字")
+    # 右 Alt + 逗号（含 AltGr 伴随 Ctrl）：立即触发，逗号不输入
+    r1 = hh_alt.handle_key(VK_CTRL, 0, False)
+    r2 = hh_alt.handle_key(VK_RMENU, 0, False)
+    r3 = hh_alt.handle_key(VK_COMMA, 0, False)
+    r4 = hh_alt.handle_key(VK_COMMA, 0, True)
+    hh_alt.handle_key(VK_RMENU, 0, True)
+    hh_alt.handle_key(VK_CTRL, 0, True)
+    good = not r1 and not r2 and r3 and r4 and events == [("start", None), "stop"] and not sent
+    ok &= good
+    print(f"  {'OK ' if good else 'FAIL'} 右 Alt+逗号 -> 立即触发、不输入逗号，events={events}")
+    # 右 Alt + 句号 -> 只出结果模式
+    events.clear()
+    hh_alt.handle_key(VK_RMENU, 0, False)
+    hh_alt.handle_key(VK_PERIOD, 0, False)
+    hh_alt.handle_key(VK_PERIOD, 0, True)
+    hh_alt.handle_key(VK_RMENU, 0, True)
+    good = events == [("start", "result"), "stop"]
+    ok &= good
+    print(f"  {'OK ' if good else 'FAIL'} 右 Alt+句号 -> 只出结果，events={events}")
+    # 右 Alt + 斜杠 -> 退出
+    events.clear()
+    hh_alt.handle_key(VK_RMENU, 0, False)
+    hh_alt.handle_key(VK_SLASH, 0, False)
+    hh_alt.handle_key(VK_SLASH, 0, True)
+    hh_alt.handle_key(VK_RMENU, 0, True)
+    good = events == ["exit", "stop"]
+    ok &= good
+    print(f"  {'OK ' if good else 'FAIL'} 右 Alt+斜杠 -> 退出，events={events}")
     hh_alt.stop()
     hh.stop()
 

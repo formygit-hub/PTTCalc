@@ -24,11 +24,16 @@ from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 # ---- 虚拟键码 -> 规范键名（与 settings_ui / daemon 的 spec 保持一致）----
+# 功能键严格区分左右；裸名仅用于兼容旧配置（0x11/0x10/0x12 通用键）
+_GENERIC_MODS = ("ctrl", "shift", "alt", "cmd")
+_ALL_MODS = frozenset(
+    _GENERIC_MODS + tuple(f"{m}_{s}" for m in _GENERIC_MODS for s in ("l", "r"))
+)
 _VK_MODS = {
-    0x11: "ctrl", 0xA2: "ctrl", 0xA3: "ctrl",
-    0x10: "shift", 0xA0: "shift", 0xA1: "shift",
-    0x12: "alt", 0xA4: "alt", 0xA5: "alt",
-    0x5B: "cmd", 0x5C: "cmd",
+    0x11: "ctrl", 0xA2: "ctrl_l", 0xA3: "ctrl_r",
+    0x10: "shift", 0xA0: "shift_l", 0xA1: "shift_r",
+    0x12: "alt", 0xA4: "alt_l", 0xA5: "alt_r",
+    0x5B: "cmd_l", 0x5C: "cmd_r",
 }
 _VK_SPECIAL = {
     0x20: "space", 0x09: "tab", 0x0D: "enter", 0x08: "backspace",
@@ -36,6 +41,9 @@ _VK_SPECIAL = {
     0x27: "right", 0x28: "down", 0x24: "home", 0x23: "end",
     0x21: "pageup", 0x22: "pagedown", 0x14: "caps_lock",
     0x90: "num_lock", 0x91: "scroll_lock", 0x2C: "print_screen",
+    # 标点键（与 settings_ui 的 event.text() 保持一致）
+    0xBC: ",", 0xBE: ".", 0xBF: "/", 0xBA: ";", 0xBB: "=",
+    0xBD: "-", 0xC0: "`", 0xDB: "[", 0xDC: "\\", 0xDD: "]", 0xDE: "'",
 }
 
 
@@ -58,6 +66,18 @@ def parse_hotkey(spec: Optional[str]) -> frozenset[str]:
     return frozenset(
         p.strip().lower() for p in str(spec).lower().replace(" ", "").split("+") if p.strip()
     )
+
+
+def expand_variants(keys: frozenset[str]) -> list[frozenset[str]]:
+    """旧配置里的裸修饰键（alt）兼容左右两侧；新配置 alt_r 只匹配右 Alt。"""
+    variants: list[frozenset[str]] = [frozenset(keys)]  # 保留裸名，兼容非 Win32 事件源
+    expanded: list[frozenset[str]] = [frozenset()]
+    for k in sorted(keys):
+        if k in _GENERIC_MODS:
+            expanded = [v | {k + "_l"} for v in expanded] + [v | {k + "_r"} for v in expanded]
+        else:
+            expanded = [v | {k} for v in expanded]
+    return variants + expanded
 
 
 @dataclass
@@ -84,6 +104,10 @@ class HoldHotkeys:
             self.bindings.append((self.ptt, None))
         if self.result_ptt and self.result_ptt != self.ptt:
             self.bindings.append((self.result_ptt, "result"))
+        self._exit_variants = expand_variants(self.exit) if self.exit else []
+        self._binding_variants = [
+            (expand_variants(keys), mode) for keys, mode in self.bindings
+        ]
 
         self._lock = threading.RLock()
         self.pressed: set[str] = set()
@@ -163,16 +187,32 @@ class HoldHotkeys:
                 return False
 
             matched = None
-            if self.exit and self.exit.issubset(self.pressed):
-                matched = (self.exit, None, True)
-            else:
-                for keys, mode in self.bindings:
-                    if keys.issubset(self.pressed):
-                        matched = (keys, mode, False)
+            for variant in self._exit_variants:
+                if variant.issubset(self.pressed):
+                    matched = (variant, None, True)
+                    break
+            if matched is None:
+                for variants, mode in self._binding_variants:
+                    for variant in variants:
+                        if variant.issubset(self.pressed):
+                            matched = (variant, mode, False)
+                            break
+                    if matched is not None:
                         break
             if matched is None:
                 return False
             keys, mode, is_exit = matched
+            # 「修饰键 + 普通键」组合（如 右 Alt+, / . / /）是专用热键：
+            # 按住即触发并拦下整个组合，绝不补发成逗号/句号/斜杠等打字输入
+            if len(keys) > 1 and (keys - _ALL_MODS):
+                self.active = True
+                self.active_binding = keys
+                self.active_mode = None if is_exit else mode
+                if is_exit:
+                    self.on_exit()
+                else:
+                    self.on_start()
+                return True
             self._start_pending(keys, mode, is_exit, ev, name)
             return True
 

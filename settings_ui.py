@@ -33,8 +33,30 @@ RESTART_KEYS = {
 }
 
 # ---- 热键录制：直接产出 pynput spec，绕开 QKeySequenceEdit 的输入法/焦点问题 ----
-_MOD_ORDER = ("ctrl", "shift", "alt", "cmd")
-_MOD_LABELS = {"ctrl": "Ctrl", "shift": "Shift", "alt": "Alt", "cmd": "Win"}
+# 功能键严格区分左右；裸名（ctrl/shift/alt/cmd）仅用于兼容旧配置
+_MOD_ORDER = (
+    "ctrl_l", "ctrl_r", "shift_l", "shift_r", "alt_l", "alt_r", "cmd_l", "cmd_r",
+    "ctrl", "shift", "alt", "cmd",
+)
+_MOD_KEY_LABELS = {
+    "ctrl_l": "左 Ctrl", "ctrl_r": "右 Ctrl", "ctrl": "Ctrl",
+    "shift_l": "左 Shift", "shift_r": "右 Shift", "shift": "Shift",
+    "alt_l": "左 Alt", "alt_r": "右 Alt", "alt": "Alt",
+    "cmd_l": "左 Win", "cmd_r": "右 Win", "cmd": "Win",
+}
+_MOD_LABELS = _MOD_KEY_LABELS
+# Windows 原生虚拟键码：区分左右修饰键
+_NATIVE_VK_SIDE = {
+    0xA2: "ctrl_l", 0xA3: "ctrl_r",
+    0xA0: "shift_l", 0xA1: "shift_r",
+    0xA4: "alt_l", 0xA5: "alt_r",
+    0x5B: "cmd_l", 0x5C: "cmd_r",
+}
+# 右 Alt(AltGr) 可能改变 event.text()，标点优先按原生虚拟键码识别
+_NATIVE_VK_PUNCT = {
+    0xBC: ",", 0xBE: ".", 0xBF: "/", 0xBA: ";", 0xBB: "=",
+    0xBD: "-", 0xC0: "`", 0xDB: "[", 0xDC: "\\", 0xDD: "]", 0xDE: "'",
+}
 _SPECIAL_KEYS = {
     Qt.Key.Key_Space: "space",
     Qt.Key.Key_Tab: "tab",
@@ -62,7 +84,6 @@ _MOD_KEY_NAMES = {
     Qt.Key.Key_Alt: "alt",
     Qt.Key.Key_Meta: "cmd",
 }
-_MOD_KEY_LABELS = {"ctrl": "Ctrl", "shift": "Shift", "alt": "Alt", "cmd": "Win"}
 _MOD_FLAGS = (
     ("ctrl", Qt.KeyboardModifier.ControlModifier),
     ("shift", Qt.KeyboardModifier.ShiftModifier),
@@ -72,7 +93,7 @@ _MOD_FLAGS = (
 
 
 def spec_to_label(spec: Optional[str]) -> str:
-    """pynput spec（ctrl+space / f2）转界面显示文本（Ctrl + Space / F2）。"""
+    """pynput spec（alt_r+, / ctrl+space / f2）转界面显示文本（右 Alt + , / Ctrl + Space / F2）。"""
     if not spec:
         return ""
     parts = [p.strip().lower() for p in str(spec).lower().split("+") if p.strip()]
@@ -80,41 +101,44 @@ def spec_to_label(spec: Optional[str]) -> str:
     for p in parts:
         if p in _MOD_LABELS:
             out.append(_MOD_LABELS[p])
-        elif p == "cmd_r":
-            out.append("Right Win")
-        elif p == "ctrl_r":
-            out.append("Right Ctrl")
         elif len(p) >= 2 and p[0] == "f" and p[1:].isdigit():
             out.append(p.upper())
+        elif len(p) == 1 and p.isalnum():
+            out.append(p.upper())
         else:
-            out.append(p.upper() if len(p) == 1 else p.capitalize())
+            out.append(p)
     return " + ".join(out)
 
 
-def _key_event_to_spec(event: QKeyEvent) -> Optional[str]:
-    """QKeyEvent -> pynput spec；纯修饰键返回 None（由 HotkeyEdit 松键逻辑处理）。"""
+def _mod_name(key: int, event: Optional[QKeyEvent]) -> str:
+    """修饰键名：Windows 下用原生虚拟键码区分左右，其他平台退回通用名。"""
+    if event is not None:
+        vk = event.nativeVirtualKey()
+        if vk in _NATIVE_VK_SIDE:
+            return _NATIVE_VK_SIDE[vk]
+    return _MOD_KEY_NAMES.get(key, "")
+
+
+def _key_base_name(event: QKeyEvent) -> Optional[str]:
+    """非修饰键名（不含修饰键）；纯修饰键返回 None。"""
     key = event.key()
     if key in _MOD_KEY_NAMES:
         return None
     if Qt.Key.Key_F1 <= key <= Qt.Key.Key_F35:
-        name = f"f{key - Qt.Key.Key_F1 + 1}"
-    elif key in _SPECIAL_KEYS:
-        name = _SPECIAL_KEYS[key]
-    elif Qt.Key.Key_A <= key <= Qt.Key.Key_Z:
-        name = chr(key).lower()
-    elif Qt.Key.Key_0 <= key <= Qt.Key.Key_9:
-        name = chr(key)
-    else:
-        text = event.text()
-        if len(text) == 1 and text.isprintable() and text.isascii():
-            name = text.lower()
-        else:
-            return None
-
-    mods = event.modifiers()
-    parts = [n for n, flag in _MOD_FLAGS if mods & flag]
-    parts.append(name)
-    return "+".join(parts)
+        return f"f{key - Qt.Key.Key_F1 + 1}"
+    if key in _SPECIAL_KEYS:
+        return _SPECIAL_KEYS[key]
+    if Qt.Key.Key_A <= key <= Qt.Key.Key_Z:
+        return chr(key).lower()
+    if Qt.Key.Key_0 <= key <= Qt.Key.Key_9:
+        return chr(key)
+    vk = event.nativeVirtualKey()
+    if vk in _NATIVE_VK_PUNCT:
+        return _NATIVE_VK_PUNCT[vk]
+    text = event.text()
+    if len(text) == 1 and text.isprintable() and text.isascii():
+        return text.lower()
+    return None
 
 
 class HotkeyEdit(QLineEdit):
@@ -194,25 +218,43 @@ class HotkeyEdit(QLineEdit):
             return
         if key in _MOD_KEY_NAMES:
             # 修饰键：既可作为组合键前缀，也可以松开即录成单个/纯修饰组合热键
-            mods = event.modifiers()
-            held = {n for n, flag in _MOD_FLAGS if mods & flag}
-            held.add(_MOD_KEY_NAMES[key])
-            self._pending_mods |= held
-            self._held_mods = held
-            label = " + ".join(_MOD_KEY_LABELS[n] for n in _MOD_ORDER if n in held)
+            mods = set(self._pending_mods)
+            for m in list(mods):
+                base = m.split("_")[0]
+                flag = dict(_MOD_FLAGS).get(base)
+                if flag is None or not (event.modifiers() & flag):
+                    mods.discard(m)
+            for generic, flag in _MOD_FLAGS:
+                if event.modifiers() & flag and not any(m.startswith(generic) for m in mods):
+                    mods.add(generic)
+            specific = _mod_name(key, event)
+            if specific:
+                mods = {m for m in mods if m != specific.split("_")[0]}
+                mods.add(specific)
+            self._pending_mods |= mods
+            self._held_mods = mods
+            label = " + ".join(_MOD_KEY_LABELS[n] for n in _MOD_ORDER if n in mods)
             self.setPlaceholderText(
                 f"已按下 {label}；直接松开即录制 {label}，或继续按其他键组成组合键…"
             )
             return
-        spec = _key_event_to_spec(event)
-        if not spec:
+        base_name = _key_base_name(event)
+        if not base_name:
             return
-        self._finish(spec)
+        mods = set(self._pending_mods)
+        for generic, flag in _MOD_FLAGS:
+            if event.modifiers() & flag and not any(m.startswith(generic) for m in mods):
+                mods.add(generic)
+        parts = [n for n in _MOD_ORDER if n in mods]
+        parts.append(base_name)
+        self._finish("+".join(parts))
 
     def keyReleaseEvent(self, event: QKeyEvent):
-        name = _MOD_KEY_NAMES.get(event.key())
-        if self._recording and name and name in self._held_mods:
+        name = _mod_name(event.key(), event)
+        generic = _MOD_KEY_NAMES.get(event.key())
+        if self._recording and name and (name in self._held_mods or generic in self._held_mods):
             self._held_mods.discard(name)
+            self._held_mods.discard(generic)
             # 所有修饰键都已松开且期间没有按其他键 -> 录成纯修饰键热键
             if not self._held_mods and self._pending_mods:
                 spec = "+".join(n for n in _MOD_ORDER if n in self._pending_mods)
@@ -346,14 +388,14 @@ class SettingsDialog(QDialog):
         form.addRow("", self.hold_check)
 
         note = QLabel(
-            "点击输入框后直接按键盘录制（Esc 或 Backspace 清空）。"
+            "点击输入框后直接按键盘录制（Esc 或 Backspace 清空），左右 Ctrl/Shift/Alt/Win 分别录制、严格区分。"
             "按住「语音输入键」按「常规」里的贴回内容输出（默认列公式 1+1=2）；"
             "按住「只出结果键」始终只贴结果 2，无需切换模式。"
-            "只出结果键留空即不启用；支持单个功能键（如 F2、Space、Ctrl、Shift）、"
-            "纯修饰键组合（如 Ctrl+Shift）和带普通键的组合（如 Ctrl+Space）。"
+            "只出结果键留空即不启用；支持单键（如 F2、Space、右 Alt）、"
+            "纯修饰键组合（如 右 Ctrl+Shift）和带普通键的组合（如 右 Alt+,）。"
             "录制修饰键时直接松开即只录修饰键，继续按其他键则录组合键。\n"
-            "开启「短按打字 / 长按语音」后：短按（0.2 秒内松开）照常输入空格或触发 Alt+逗号等组合，"
-            "长按不放才触发语音，且不会在微信等软件里敲出空格。关闭则恢复旧的立即触发模式。"
+            "带普通键的组合（如 右 Alt+, / . / /）按住即触发并拦下整个组合，不会输入逗号、句号或斜杠；"
+            "单键（如空格）在开启「短按打字 / 长按语音」时短按照常打字、长按才触发语音且不敲键。"
         )
         note.setWordWrap(True)
         form.addRow(note)
