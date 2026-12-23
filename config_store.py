@@ -54,6 +54,7 @@ DEFAULTS: dict = {
     "exit_hotkey": "ctrl+alt+q",   # 退出服务热键，null/空 禁用
     "hold_mode": True,             # Windows 长短按区分：短按原样打字，长按才触发语音且不敲键
     "hold_delay": 0.20,            # 长按判定阈值（秒）
+    "max_hold": 30.0,              # 单次按住最长录音秒数，到时强制停止；0=禁用兜底
     "trigger": "计算",              # 触发命令词
     "strict_trigger": True,         # 只认触发词开头
     "trigger_aliases": [],          # 非严格模式补充别名，如 ["算一下", "帮我算"]
@@ -109,6 +110,10 @@ def load_config(path: Optional[str] = None) -> dict:
         cfg["digits"] = max(0, min(15, int(cfg.get("digits", DEFAULTS["digits"]))))
     except (TypeError, ValueError):
         cfg["digits"] = DEFAULTS["digits"]
+    try:
+        cfg["max_hold"] = max(0.0, min(300.0, float(cfg.get("max_hold", DEFAULTS["max_hold"]))))
+    except (TypeError, ValueError):
+        cfg["max_hold"] = DEFAULTS["max_hold"]
     return cfg
 
 

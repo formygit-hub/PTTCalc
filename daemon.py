@@ -219,16 +219,41 @@ class PTTHotkeys:
         self.active = False
         self.active_binding: Optional[frozenset[str]] = None
         self.active_mode: Optional[str] = None
+        # 最长按住兜底：pynput 在前台抢焦点时可能收不到松开事件，到时强制收束录音
+        self.max_hold = max(0.0, float(cfg.get("max_hold", 30.0)))
+        self._watchdog: Optional[threading.Timer] = None
         self.listener = None
+
+    def _arm_watchdog(self) -> None:
+        self._disarm_watchdog()
+        if self.max_hold <= 0:
+            return
+        self._watchdog = threading.Timer(self.max_hold, self._on_watchdog)
+        self._watchdog.daemon = True
+        self._watchdog.start()
+
+    def _disarm_watchdog(self) -> None:
+        if self._watchdog is not None:
+            self._watchdog.cancel()
+            self._watchdog = None
+
+    def _deactivate(self) -> None:
+        self.active = False
+        self.active_binding = None
+        self.active_mode = None
+        self._disarm_watchdog()
+
+    def _on_watchdog(self) -> None:
+        if self.active:
+            self._deactivate()
+            self.on_stop()
 
     def on_press(self, key):
         k = norm_key(key)
         self.pressed.add(k)
         for variant in self._exit_variants:
             if variant.issubset(self.pressed):
-                self.active = False
-                self.active_binding = None
-                self.active_mode = None
+                self._deactivate()
                 self.pressed.clear()
                 self.on_exit()
                 return
@@ -239,6 +264,7 @@ class PTTHotkeys:
                         self.active = True
                         self.active_binding = variant
                         self.active_mode = mode
+                        self._arm_watchdog()
                         self.on_start()
                         return
 
@@ -247,9 +273,7 @@ class PTTHotkeys:
         self.pressed.discard(k)
         if (self.active and self.active_binding is not None
                 and not self.active_binding.issubset(self.pressed)):
-            self.active = False
-            self.active_binding = None
-            self.active_mode = None
+            self._deactivate()
             self.on_stop()
 
     def start(self):
@@ -263,6 +287,7 @@ class PTTHotkeys:
         return self.listener
 
     def stop(self):
+        self._disarm_watchdog()
         if self.listener:
             self.listener.stop()
 

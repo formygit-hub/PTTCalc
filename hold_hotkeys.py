@@ -17,8 +17,8 @@ Windows 低层键盘钩子：全热键「短按打字 / 长按语音」。
 from __future__ import annotations
 
 import ctypes
+import logging
 import threading
-import time
 from ctypes import wintypes
 from dataclasses import dataclass, field
 from typing import Callable, Optional
@@ -174,7 +174,51 @@ class HoldHotkeys:
         self.active = False
         self.active_binding: Optional[frozenset[str]] = None
         self.active_mode: Optional[str] = None
+        # 最长按住兜底（秒）：松开事件丢失/钩子异常时，到时强制结束录音，
+        # 避免麦克风一直占用。0 表示禁用兜底。
+        self.max_hold = max(0.0, float(cfg.get("max_hold", 30.0)))
+        self._watchdog: Optional[threading.Timer] = None
         self.backend = None
+
+    # ---------- 激活 / 收束（统一维护看门狗，避免重复 start/stop）----------
+    def _activate(self, keys: frozenset[str], mode: Optional[str], is_exit: bool) -> None:
+        self.active = True
+        self.active_binding = keys
+        self.active_mode = None if is_exit else mode
+        self._arm_watchdog()
+        if is_exit:
+            self.on_exit()
+        else:
+            self.on_start()
+
+    def _deactivate(self) -> None:
+        self.active = False
+        self.active_binding = None
+        self.active_mode = None
+        self._disarm_watchdog()
+
+    def _arm_watchdog(self) -> None:
+        self._disarm_watchdog()
+        if self.max_hold <= 0:
+            return
+        self._watchdog = threading.Timer(self.max_hold, self._on_watchdog)
+        self._watchdog.daemon = True
+        self._watchdog.start()
+
+    def _disarm_watchdog(self) -> None:
+        if self._watchdog is not None:
+            self._watchdog.cancel()
+            self._watchdog = None
+
+    def _on_watchdog(self) -> None:
+        with self._lock:
+            if not self.active:
+                return
+            binding = self.active_binding
+            self._deactivate()
+            # 看门狗只兜底收束录音；退出键被看门狗触发不重复调 on_exit
+            if binding is not None:
+                self.on_stop()
 
     # ---------- 补发被临时拦下的按键（仅 Windows 实际发送）----------
     def _send_key(self, vk: int, scan: int, flags: int, up: bool) -> None:
@@ -207,13 +251,13 @@ class HoldHotkeys:
                     r_vk, r_scan, r_flags = self._replay_up.pop(name)
                     self._send_key(r_vk, r_scan, r_flags, True)
                     return True
-                # 长按激活中：吞掉热键内按键的松开，最后一个松开时结束录音
+                # 长按激活中：吞掉热键内按键的松开，绑定所需按键一旦不全在
+                # 按住集合里即结束录音。不再要求"松开的键必须属于绑定"——
+                # 松开键侧名漂移（如右 Alt 松开被报成通用左 Alt）时也能正常停止，
+                # 避免 active 挂住、麦克风不释放。
                 if self.active:
-                    if (key_in_binding(name, self.active_binding)
-                            and not self.active_binding.issubset(self.pressed)):
-                        self.active = False
-                        self.active_binding = None
-                        self.active_mode = None
+                    if not self.active_binding.issubset(self.pressed):
+                        self._deactivate()
                         self.on_stop()
                     return True
                 # 等待长按判定中：热键全松开 -> 短按，补发 down+up
@@ -263,13 +307,7 @@ class HoldHotkeys:
             # 「修饰键 + 普通键」组合（如 右 Alt+, / . / /）是专用热键：
             # 按住即触发并拦下整个组合，绝不补发成逗号/句号/斜杠等打字输入
             if len(keys) > 1 and (keys - _ALL_MODS):
-                self.active = True
-                self.active_binding = keys
-                self.active_mode = None if is_exit else mode
-                if is_exit:
-                    self.on_exit()
-                else:
-                    self.on_start()
+                self._activate(keys, mode, is_exit)
                 return True
             self._start_pending(keys, mode, is_exit, ev, name)
             return True
@@ -303,15 +341,9 @@ class HoldHotkeys:
             self._pending = None
             if is_exit:
                 # 沿用激活态吞掉自动重复按键，避免长按期间反复触发退出
-                self.active = True
-                self.active_binding = keys
-                self.active_mode = None
-                self.on_exit()
+                self._activate(keys, None, True)
             else:
-                self.active = True
-                self.active_binding = keys
-                self.active_mode = mode
-                self.on_start()
+                self._activate(keys, mode, False)
 
     def start(self):
         self.backend = _WinHookBackend(self.handle_key)
@@ -323,9 +355,7 @@ class HoldHotkeys:
             self._cancel_pending()
             self.pressed.clear()
             self._replay_up.clear()
-            self.active = False
-            self.active_binding = None
-            self.active_mode = None
+            self._deactivate()
         if self.backend is not None:
             self.backend.stop()
             self.backend = None
@@ -365,30 +395,41 @@ class _WinHookBackend:
         self._running.set()
         self._thread = threading.Thread(target=self._run, daemon=True, name="PTTCalcKeyHook")
         self._thread.start()
-        if not self._installed.wait(timeout=3):
-            raise RuntimeError("键盘钩子安装超时")
+        # LL 钩子安装通常瞬时完成；给 5 秒余量，并在超时时报出线程是否仍存活，
+        # 避免笼统的"安装超时"掩盖真正卡点（权限/被输入法或杀软拦截/线程卡住）。
+        if not self._installed.wait(timeout=5):
+            alive = self._thread.is_alive() if self._thread else False
+            raise RuntimeError(f"键盘钩子安装超时（钩子线程仍存活={alive}）")
         if self._error is not None:
             raise self._error
 
     def _run(self) -> None:
-        user32 = ctypes.windll.user32
-        kernel32 = ctypes.windll.kernel32
-        # 64 位 Windows 必须显式声明句柄/LRESULT 类型，否则会被默认 c_int 截断
-        user32.SetWindowsHookExW.argtypes = [ctypes.c_int, ctypes.c_void_p,
-                                             wintypes.HMODULE, wintypes.DWORD]
-        user32.SetWindowsHookExW.restype = wintypes.HHOOK
-        user32.CallNextHookEx.argtypes = [wintypes.HHOOK, ctypes.c_int,
-                                          wintypes.WPARAM, wintypes.LPARAM]
-        user32.CallNextHookEx.restype = wintypes.LRESULT
-        user32.UnhookWindowsHookEx.argtypes = [wintypes.HHOOK]
-        user32.UnhookWindowsHookEx.restype = wintypes.BOOL
-        user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND,
-                                       wintypes.UINT, wintypes.UINT]
-        user32.GetMessageW.restype = wintypes.LRESULT
-        kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
-        kernel32.GetModuleHandleW.restype = wintypes.HMODULE
-        HOOKPROC = ctypes.WINFUNCTYPE(wintypes.LRESULT, ctypes.c_int,
-                                      wintypes.WPARAM, wintypes.LPARAM)
+        try:
+            user32 = ctypes.windll.user32
+            kernel32 = ctypes.windll.kernel32
+            # 64 位 Windows 必须显式声明句柄/LRESULT 类型，否则会被默认 c_int 截断
+            user32.SetWindowsHookExW.argtypes = [ctypes.c_int, ctypes.c_void_p,
+                                                 wintypes.HMODULE, wintypes.DWORD]
+            user32.SetWindowsHookExW.restype = wintypes.HHOOK
+            user32.CallNextHookEx.argtypes = [wintypes.HHOOK, ctypes.c_int,
+                                              wintypes.WPARAM, wintypes.LPARAM]
+            user32.CallNextHookEx.restype = wintypes.LRESULT
+            user32.UnhookWindowsHookEx.argtypes = [wintypes.HHOOK]
+            user32.UnhookWindowsHookEx.restype = wintypes.BOOL
+            user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND,
+                                           wintypes.UINT, wintypes.UINT]
+            user32.GetMessageW.restype = wintypes.LRESULT
+            kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+            kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+            kernel32.GetLastError.restype = wintypes.DWORD
+            HOOKPROC = ctypes.WINFUNCTYPE(wintypes.LRESULT, ctypes.c_int,
+                                          wintypes.WPARAM, wintypes.LPARAM)
+        except Exception as e:
+            # 初始化阶段失败也要回传错误并置位事件，避免主线程干等成"安装超时"
+            self._error = e
+            logging.error("键盘钩子线程初始化失败：%s", e)
+            self._installed.set()
+            return
 
         def hook_proc(nCode, wParam, lParam):
             if nCode >= 0 and wParam in (WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP):
@@ -404,13 +445,18 @@ class _WinHookBackend:
 
         try:
             self._proc = HOOKPROC(hook_proc)
+            # WH_KEYBOARD_LL 是全局低层钩子，hMod 传 NULL 即可，不需要模块句柄；
+            # 传 GetModuleHandleW 在部分冻结/打包环境下反而可能导致安装失败。
             self._hook = user32.SetWindowsHookExW(
-                WH_KEYBOARD_LL, self._proc, kernel32.GetModuleHandleW(None), 0
+                WH_KEYBOARD_LL, self._proc, None, 0
             )
             if not self._hook:
-                raise OSError("SetWindowsHookExW 返回空句柄")
+                err = kernel32.GetLastError()
+                raise OSError(f"SetWindowsHookExW 返回空句柄，Win32 错误码 {err}")
+            logging.info("键盘钩子安装成功（WH_KEYBOARD_LL）")
         except Exception as e:
             self._error = e
+            logging.error("键盘钩子安装失败：%s", e)
             self._installed.set()
             return
 

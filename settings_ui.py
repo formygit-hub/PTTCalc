@@ -52,6 +52,14 @@ _NATIVE_VK_SIDE = {
     0xA4: "alt_l", 0xA5: "alt_r",
     0x5B: "cmd_l", 0x5C: "cmd_r",
 }
+# 通用修饰键码 -> (左专用 VK, 右专用 VK, 左名, 右名)
+# Qt 在部分键盘/输入法下只给通用 VK(0x10/0x11/0x12)，不给 0xA0~0xA5，
+# 此时用左右专用键的异步按键状态反查当前按下的是哪一侧。
+_GENERIC_VK_SIDE = {
+    0x11: (0xA2, 0xA3, "ctrl_l", "ctrl_r"),
+    0x10: (0xA0, 0xA1, "shift_l", "shift_r"),
+    0x12: (0xA4, 0xA5, "alt_l", "alt_r"),
+}
 # 右 Alt(AltGr) 可能改变 event.text()，标点优先按原生虚拟键码识别
 _NATIVE_VK_PUNCT = {
     0xBC: ",", 0xBE: ".", 0xBF: "/", 0xBA: ";", 0xBB: "=",
@@ -110,12 +118,36 @@ def spec_to_label(spec: Optional[str]) -> str:
     return " + ".join(out)
 
 
+def _side_from_generic_vk(generic_vk: int) -> str:
+    """通用修饰键码下，用异步按键状态反查当前按下的左/右专用键。
+
+    仅 Windows 有效；查不到两侧状态时返回空串，由调用方回退裸名。
+    """
+    info = _GENERIC_VK_SIDE.get(generic_vk)
+    if not info:
+        return ""
+    left_vk, right_vk, left_name, right_name = info
+    try:
+        import ctypes
+        get_state = ctypes.windll.user32.GetAsyncKeyState
+        if get_state(right_vk) & 0x8000:
+            return right_name
+        if get_state(left_vk) & 0x8000:
+            return left_name
+    except Exception:
+        return ""
+    return ""
+
+
 def _mod_name(key: int, event: Optional[QKeyEvent]) -> str:
-    """修饰键名：Windows 下用原生虚拟键码区分左右，其他平台退回通用名。"""
+    """修饰键名：Windows 下优先原生专用码，通用码再用异步状态反查左右。"""
     if event is not None:
         vk = event.nativeVirtualKey()
         if vk in _NATIVE_VK_SIDE:
             return _NATIVE_VK_SIDE[vk]
+        side = _side_from_generic_vk(vk)
+        if side:
+            return side
     return _MOD_KEY_NAMES.get(key, "")
 
 

@@ -106,6 +106,12 @@ class _MicRecorder:
 
     def stop(self):
         self._stop.set()
+        # 排空残留音频队列，避免 chunks() 在 stop 后还卡在取残留数据上
+        while True:
+            try:
+                self.q.get_nowait()
+            except queue.Empty:
+                break
         if self.stream is not None:
             try:
                 self.stream.stop()
