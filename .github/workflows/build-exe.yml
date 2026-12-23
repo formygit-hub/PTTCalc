@@ -1,0 +1,64 @@
+name: Build Windows EXE
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: PyInstaller (Windows x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout (with Git LFS model)
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          python -m pip install pyinstaller
+
+      - name: Verify built-in model
+        shell: pwsh
+        run: |
+          $m = "models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09/model.int8.onnx"
+          if (-not (Test-Path $m)) { throw "LFS model missing: $m" }
+          Write-Host ("Model size: {0:N0} bytes" -f (Get-Item $m).Length)
+
+      - name: Build with PyInstaller
+        run: python -m PyInstaller --noconfirm --clean PTTCalc.spec
+
+      - name: Bundle model beside exe
+        shell: pwsh
+        run: |
+          Copy-Item -Path "models" -Destination "dist\PTTCalc\models" -Recurse -Force
+
+      - name: Zip release package
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "dist\PTTCalc\*" -DestinationPath "PTTCalc_win64.zip" -CompressionLevel Optimal
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PTTCalc_win64
+          path: PTTCalc_win64.zip
+          if-no-files-found: error
+
+      - name: Attach zip to Release (tag push only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: PTTCalc_win64.zip
