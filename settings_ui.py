@@ -12,11 +12,11 @@ from __future__ import annotations
 
 from typing import Optional
 
-from PyQt6.QtCore import QThread, pyqtSignal
-from PyQt6.QtGui import QKeySequence
+from PyQt6.QtCore import Qt, QThread, pyqtSignal
+from PyQt6.QtGui import QKeyEvent
 from PyQt6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout,
-    QHBoxLayout, QKeySequenceEdit, QLabel, QLineEdit, QMessageBox,
+    QHBoxLayout, QLabel, QLineEdit, QMessageBox,
     QProgressBar, QPushButton, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
 )
 
@@ -31,37 +31,168 @@ RESTART_KEYS = {
     "whisper_model", "whisper_compute_type", "whisper_prompt", "language",
 }
 
-# ---- 热键格式互转：pynput spec  <->  QKeySequence 文本 ---------------------
-_SPEC_TO_SEQ = {"ctrl": "Ctrl", "shift": "Shift", "alt": "Alt", "cmd": "Ctrl", "space": "Space"}
-_SEQ_TO_SPEC = {"ctrl": "ctrl", "shift": "shift", "alt": "alt", "space": "space"}
+# ---- 热键录制：直接产出 pynput spec，绕开 QKeySequenceEdit 的输入法/焦点问题 ----
+_MOD_ORDER = ("ctrl", "shift", "alt", "cmd")
+_MOD_LABELS = {"ctrl": "Ctrl", "shift": "Shift", "alt": "Alt", "cmd": "Win"}
+_SPECIAL_KEYS = {
+    Qt.Key.Key_Space: "space",
+    Qt.Key.Key_Tab: "tab",
+    Qt.Key.Key_Return: "enter",
+    Qt.Key.Key_Enter: "enter",
+    Qt.Key.Key_Backspace: "backspace",
+    Qt.Key.Key_Delete: "delete",
+    Qt.Key.Key_Insert: "insert",
+    Qt.Key.Key_Up: "up",
+    Qt.Key.Key_Down: "down",
+    Qt.Key.Key_Left: "left",
+    Qt.Key.Key_Right: "right",
+    Qt.Key.Key_Home: "home",
+    Qt.Key.Key_End: "end",
+    Qt.Key.Key_PageUp: "pageup",
+    Qt.Key.Key_PageDown: "pagedown",
+    Qt.Key.Key_CapsLock: "caps_lock",
+    Qt.Key.Key_NumLock: "num_lock",
+    Qt.Key.Key_ScrollLock: "scroll_lock",
+    Qt.Key.Key_Print: "print_screen",
+}
+_MOD_KEYS = {Qt.Key.Key_Control, Qt.Key.Key_Shift, Qt.Key.Key_Alt, Qt.Key.Key_Meta}
 
 
-def spec_to_sequence(spec: Optional[str]) -> str:
-    """pynput 风格 spec（ctrl+space / f2）转 QKeySequence 文本（Ctrl+Space / F2）。"""
+def spec_to_label(spec: Optional[str]) -> str:
+    """pynput spec（ctrl+space / f2）转界面显示文本（Ctrl + Space / F2）。"""
     if not spec:
         return ""
+    parts = [p.strip().lower() for p in str(spec).lower().split("+") if p.strip()]
     out = []
-    for p in str(spec).lower().split("+"):
-        if p in _SPEC_TO_SEQ:
-            out.append(_SPEC_TO_SEQ[p])
+    for p in parts:
+        if p in _MOD_LABELS:
+            out.append(_MOD_LABELS[p])
+        elif p == "cmd_r":
+            out.append("Right Win")
         elif p == "ctrl_r":
-            out.append("Ctrl")
+            out.append("Right Ctrl")
         elif len(p) >= 2 and p[0] == "f" and p[1:].isdigit():
             out.append(p.upper())
         else:
-            out.append(p.capitalize())
-    return "+".join(out)
+            out.append(p.upper() if len(p) == 1 else p.capitalize())
+    return " + ".join(out)
 
 
-def sequence_to_spec(seq: Optional[str]) -> str:
-    """QKeySequence 文本转回 pynput spec。"""
-    if not seq:
-        return ""
-    out = []
-    for p in str(seq).split("+"):
-        low = p.lower()
-        out.append(_SEQ_TO_SPEC.get(low, low))
-    return "+".join(out)
+def _key_event_to_spec(event: QKeyEvent) -> Optional[str]:
+    """QKeyEvent -> pynput spec；纯修饰键返回 None（等待后续组合键）。"""
+    key = event.key()
+    if key in _MOD_KEYS:
+        return None
+    if Qt.Key.Key_F1 <= key <= Qt.Key.Key_F35:
+        name = f"f{key - Qt.Key.Key_F1 + 1}"
+    elif key in _SPECIAL_KEYS:
+        name = _SPECIAL_KEYS[key]
+    elif Qt.Key.Key_A <= key <= Qt.Key.Key_Z:
+        name = chr(key).lower()
+    elif Qt.Key.Key_0 <= key <= Qt.Key.Key_9:
+        name = chr(key)
+    else:
+        text = event.text()
+        if len(text) == 1 and text.isprintable() and text.isascii():
+            name = text.lower()
+        else:
+            return None
+
+    mods = event.modifiers()
+    parts = []
+    if mods & Qt.KeyboardModifier.ControlModifier:
+        parts.append("ctrl")
+    if mods & Qt.KeyboardModifier.ShiftModifier:
+        parts.append("shift")
+    if mods & Qt.KeyboardModifier.AltModifier:
+        parts.append("alt")
+    if mods & Qt.KeyboardModifier.MetaModifier:
+        parts.append("cmd")
+    parts.append(name)
+    return "+".join(parts)
+
+
+class HotkeyEdit(QLineEdit):
+    """点击后直接按键盘录制快捷键，禁用输入法，输出 daemon 可直接使用的 spec。"""
+
+    specChanged = pyqtSignal(str)
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self._spec = ""
+        self._recording = False
+        self.setReadOnly(True)
+        self.setPlaceholderText("点击此处后按键盘录制…")
+        # 关键：关闭输入法，避免中文输入状态下按键被 IME 吃掉
+        self.setAttribute(Qt.WidgetAttribute.WA_InputMethodEnabled, False)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def spec(self) -> str:
+        return self._spec
+
+    def set_spec(self, spec: Optional[str]) -> None:
+        self._spec = str(spec or "").strip().lower()
+        self._recording = False
+        self.setText(spec_to_label(self._spec))
+        self.setPlaceholderText("点击此处后按键盘录制…")
+
+    def clear_spec(self) -> None:
+        self.set_spec("")
+        self.specChanged.emit("")
+
+    def _begin_recording(self) -> None:
+        self._recording = True
+        self.setText("")
+        self.setPlaceholderText("请按下要录制的快捷键…（Esc 清空）")
+
+    def mousePressEvent(self, event):
+        self.setFocus(Qt.FocusReason.MouseFocusReason)
+        self._begin_recording()
+        super().mousePressEvent(event)
+
+    def focusInEvent(self, event):
+        self._begin_recording()
+        super().focusInEvent(event)
+
+    def focusOutEvent(self, event):
+        self._recording = False
+        self.setText(spec_to_label(self._spec))
+        self.setPlaceholderText("点击此处后按键盘录制…")
+        super().focusOutEvent(event)
+
+    def keyPressEvent(self, event: QKeyEvent):
+        key = event.key()
+        if key == Qt.Key.Key_Escape:
+            self.clear_spec()
+            return
+        if key in (Qt.Key.Key_Backspace, Qt.Key.Key_Delete):
+            self.clear_spec()
+            return
+        # 修饰键单独按下：提示继续按组合键，不结束录制
+        if key in _MOD_KEYS:
+            key_mod = {
+                Qt.Key.Key_Control: "Ctrl", Qt.Key.Key_Shift: "Shift",
+                Qt.Key.Key_Alt: "Alt", Qt.Key.Key_Meta: "Win",
+            }.get(key)
+            mods = event.modifiers()
+            held = [m for m, flag in (
+                ("Ctrl", Qt.KeyboardModifier.ControlModifier),
+                ("Shift", Qt.KeyboardModifier.ShiftModifier),
+                ("Alt", Qt.KeyboardModifier.AltModifier),
+                ("Win", Qt.KeyboardModifier.MetaModifier),
+            ) if mods & flag]
+            if key_mod and key_mod not in held:
+                held.append(key_mod)
+            self.setPlaceholderText("已按下 " + " + ".join(held) + "，继续按组合键…")
+            return
+        spec = _key_event_to_spec(event)
+        if not spec:
+            return
+        self._spec = spec
+        self._recording = False
+        self.setText(spec_to_label(spec))
+        self.setPlaceholderText("点击此处后按键盘录制…")
+        self.specChanged.emit(spec)
 
 
 class DownloadWorker(QThread):
@@ -100,6 +231,12 @@ class SettingsDialog(QDialog):
         if self._worker is not None and self._worker.isRunning():
             self._worker.wait(5000)
         event.accept()
+
+    def showEvent(self, event):
+        # 由托盘唤起时主动置前，避免窗口无焦点导致按键录不进去
+        super().showEvent(event)
+        self.raise_()
+        self.activateWindow()
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self):
@@ -166,13 +303,16 @@ class SettingsDialog(QDialog):
         page = QWidget()
         form = QFormLayout(page)
 
-        self.ptt_key = QKeySequenceEdit()
+        self.ptt_key = HotkeyEdit()
         form.addRow("语音输入键（按住说话）", self.ptt_key)
 
-        self.exit_key = QKeySequenceEdit()
+        self.exit_key = HotkeyEdit()
         form.addRow("退出服务键", self.exit_key)
 
-        note = QLabel("单键如 F2：按住开始、松开结束；组合键如 Ctrl+Space：按一下开始、再按结束。")
+        note = QLabel(
+            "点击输入框后直接按键盘录制（Esc 或 Backspace 清空）。"
+            "单键如 F2：按住开始、松开结束；组合键如 Ctrl+Space：按一下开始、再按结束。"
+        )
         note.setWordWrap(True)
         form.addRow(note)
         return page
@@ -246,8 +386,8 @@ class SettingsDialog(QDialog):
         self.degrees_check.setChecked(bool(c.get("degrees", True)))
         self.digits_spin.setValue(int(c.get("digits", 10)))
 
-        self.ptt_key.setKeySequence(QKeySequence(spec_to_sequence(c.get("hotkey"))))
-        self.exit_key.setKeySequence(QKeySequence(spec_to_sequence(c.get("exit_hotkey"))))
+        self.ptt_key.set_spec(c.get("hotkey"))
+        self.exit_key.set_spec(c.get("exit_hotkey"))
 
         self.backend_box.setCurrentIndex(self.backend_box.findData(c["backend"]))
         self._on_backend_changed()
@@ -342,8 +482,8 @@ class SettingsDialog(QDialog):
         c["degrees"] = self.degrees_check.isChecked()
         c["digits"] = self.digits_spin.value()
 
-        c["hotkey"] = sequence_to_spec(self.ptt_key.keySequence().toString())
-        c["exit_hotkey"] = sequence_to_spec(self.exit_key.keySequence().toString())
+        c["hotkey"] = self.ptt_key.spec()
+        c["exit_hotkey"] = self.exit_key.spec()
 
         backend = self._current_backend()
         c["backend"] = backend
