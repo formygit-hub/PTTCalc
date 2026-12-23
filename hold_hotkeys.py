@@ -23,6 +23,10 @@ from ctypes import wintypes
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
+# ctypes.wintypes 未提供 LRESULT；64 位 Windows 下 LRESULT 是指针宽度的有符号整型，
+# 用 c_ssize_t 对齐（与 HWND/LPARAM 同为指针宽度）。
+LRESULT = ctypes.c_ssize_t
+
 # ---- 虚拟键码 -> 规范键名（与 settings_ui / daemon 的 spec 保持一致）----
 # 功能键严格区分左右；裸名仅用于兼容旧配置（0x11/0x10/0x12 通用键）
 LLKHF_EXTENDED = 0x01
@@ -413,16 +417,16 @@ class _WinHookBackend:
             user32.SetWindowsHookExW.restype = wintypes.HHOOK
             user32.CallNextHookEx.argtypes = [wintypes.HHOOK, ctypes.c_int,
                                               wintypes.WPARAM, wintypes.LPARAM]
-            user32.CallNextHookEx.restype = wintypes.LRESULT
+            user32.CallNextHookEx.restype = LRESULT
             user32.UnhookWindowsHookEx.argtypes = [wintypes.HHOOK]
             user32.UnhookWindowsHookEx.restype = wintypes.BOOL
             user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND,
                                            wintypes.UINT, wintypes.UINT]
-            user32.GetMessageW.restype = wintypes.LRESULT
+            user32.GetMessageW.restype = LRESULT
             kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
             kernel32.GetModuleHandleW.restype = wintypes.HMODULE
             kernel32.GetLastError.restype = wintypes.DWORD
-            HOOKPROC = ctypes.WINFUNCTYPE(wintypes.LRESULT, ctypes.c_int,
+            HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int,
                                           wintypes.WPARAM, wintypes.LPARAM)
         except Exception as e:
             # 初始化阶段失败也要回传错误并置位事件，避免主线程干等成"安装超时"
