@@ -24,6 +24,7 @@ from typing import Callable, Optional
 
 import autostart
 import config_store
+import hold_hotkeys
 from evaluator import EvalError, evaluate, format_result
 from output import copy_to_clipboard
 from parser_zh import ParseError, to_expression
@@ -354,6 +355,22 @@ class Daemon:
     def _restart_hotkeys(self):
         if self.hotkeys:
             self.hotkeys.stop()
+        self.listener = None
+        # Windows 优先使用长短按区分模式：短按照常打字，长按触发语音且不向微信等软件发送按键
+        if (platform.system() == "Windows" and self.cfg.get("hold_mode", True)):
+            try:
+                self.hotkeys = hold_hotkeys.HoldHotkeys(
+                    self._start, self._stop, self._exit, self.cfg
+                )
+                self.listener = self.hotkeys.start()
+                logging.info("热键模式：长短按区分（短按打字 / 长按语音，阈值 %.2fs）",
+                             self.hotkeys.hold_delay)
+                return
+            except Exception as e:
+                logging.warning("长短按热键不可用，回退普通监听：%s: %s",
+                                type(e).__name__, e)
+                if self.hotkeys:
+                    self.hotkeys.stop()
         self.hotkeys = PTTHotkeys(self._start, self._stop, self._exit, self.cfg)
         try:
             self.listener = self.hotkeys.start()
@@ -531,6 +548,49 @@ def selftest(cfg: dict) -> int:
     good = events == ["start", "stop", "start", "stop"] and modes == [None, "result"]
     ok &= good
     print(f"  {'OK ' if good else 'FAIL'} f2=主模式 / ctrl+f3=只出结果 -> {events}, {modes}")
+
+    print("--- 长短按区分（短按打字 / 长按语音）---")
+    VK_SPACE, VK_MENU, VK_OEM_COMMA = 0x20, 0x12, 0xBC
+    events, sent = [], []
+    hh = hold_hotkeys.HoldHotkeys(lambda: events.append("start"),
+                                  lambda: events.append("stop"),
+                                  lambda: events.append("exit"),
+                                  dict(cfg, hotkey="space", result_hotkey="", exit_hotkey="",
+                                       hold_delay=0.15))
+    hh._send_key = lambda vk, scan, flags, up: sent.append((vk, up))
+    # 短按空格：拦下后原样补发，不触发录音
+    c1 = hh.handle_key(VK_SPACE, 0, False)
+    time.sleep(0.04)
+    c2 = hh.handle_key(VK_SPACE, 0, True)
+    good = c1 and c2 and not events and sent == [(VK_SPACE, False), (VK_SPACE, True)]
+    ok &= good
+    print(f"  {'OK ' if good else 'FAIL'} 短按空格 -> 补发按键、不录音，sent={sent}")
+    sent.clear()
+    # 长按空格：0.15s 后触发录音，期间重复按下与松开都不传给前台
+    c3 = hh.handle_key(VK_SPACE, 0, False)
+    time.sleep(0.22)
+    c4 = hh.handle_key(VK_SPACE, 0, False)  # 自动重复
+    c5 = hh.handle_key(VK_SPACE, 0, True)
+    good = c3 and c4 and c5 and events == ["start", "stop"] and not sent
+    ok &= good
+    print(f"  {'OK ' if good else 'FAIL'} 长按空格 -> 触发录音、不敲空格，events={events}")
+    # Alt + 逗号：热键为 Alt 时，短按组合完整放行，不触发录音
+    events.clear(); sent.clear()
+    hh_alt = hold_hotkeys.HoldHotkeys(lambda: events.append("start"),
+                                      lambda: events.append("stop"),
+                                      lambda: events.append("exit"),
+                                      dict(cfg, hotkey="alt", result_hotkey="", exit_hotkey="",
+                                           hold_delay=0.15))
+    hh_alt._send_key = lambda vk, scan, flags, up: sent.append((vk, up))
+    c6 = hh_alt.handle_key(VK_MENU, 0, False)
+    c7 = hh_alt.handle_key(VK_OEM_COMMA, 0, False)
+    c8 = hh_alt.handle_key(VK_OEM_COMMA, 0, True)
+    c9 = hh_alt.handle_key(VK_MENU, 0, True)
+    good = c6 and not c7 and not c8 and c9 and not events
+    ok &= good
+    print(f"  {'OK ' if good else 'FAIL'} Alt+逗号短按 -> 组合放行、不录音，sent={sent}")
+    hh_alt.stop()
+    hh.stop()
 
     print("--- 无剪贴板环境降级 ---")
     try:

@@ -26,7 +26,8 @@ import model_manager
 
 # 保存后需要重建热键监听 / 识别器才生效的项
 RESTART_KEYS = {
-    "hotkey", "result_hotkey", "exit_hotkey", "backend", "sherpa_model_dir", "vosk_model",
+    "hotkey", "result_hotkey", "exit_hotkey", "hold_mode", "hold_delay",
+    "backend", "sherpa_model_dir", "vosk_model",
     "num_threads", "use_itn", "hotwords_file", "hotwords_score",
     "whisper_model", "whisper_compute_type", "whisper_prompt", "language",
 }
@@ -341,13 +342,18 @@ class SettingsDialog(QDialog):
         self.exit_key = HotkeyEdit()
         form.addRow("退出服务键", self.exit_key)
 
+        self.hold_check = QCheckBox("短按打字 / 长按语音（仅 Windows，长按不向其他软件发送按键）")
+        form.addRow("", self.hold_check)
+
         note = QLabel(
             "点击输入框后直接按键盘录制（Esc 或 Backspace 清空）。"
             "按住「语音输入键」按「常规」里的贴回内容输出（默认列公式 1+1=2）；"
             "按住「只出结果键」始终只贴结果 2，无需切换模式。"
-            "只出结果键留空即不启用；支持单个功能键（如 F2、Ctrl、Shift）、"
-            "纯修饰键组合（如 Ctrl+Shift）和带普通键的组合（如 Ctrl+Space）："
-            "按住开始、松开结束；录制修饰键时直接松开即只录修饰键，继续按其他键则录组合键。"
+            "只出结果键留空即不启用；支持单个功能键（如 F2、Space、Ctrl、Shift）、"
+            "纯修饰键组合（如 Ctrl+Shift）和带普通键的组合（如 Ctrl+Space）。"
+            "录制修饰键时直接松开即只录修饰键，继续按其他键则录组合键。\n"
+            "开启「短按打字 / 长按语音」后：短按（0.2 秒内松开）照常输入空格或触发 Alt+逗号等组合，"
+            "长按不放才触发语音，且不会在微信等软件里敲出空格。关闭则恢复旧的立即触发模式。"
         )
         note.setWordWrap(True)
         form.addRow(note)
@@ -425,6 +431,7 @@ class SettingsDialog(QDialog):
         self.ptt_key.set_spec(c.get("hotkey"))
         self.result_key.set_spec(c.get("result_hotkey"))
         self.exit_key.set_spec(c.get("exit_hotkey"))
+        self.hold_check.setChecked(bool(c.get("hold_mode", True)))
 
         self.backend_box.setCurrentIndex(self.backend_box.findData(c["backend"]))
         self._on_backend_changed()
@@ -522,6 +529,7 @@ class SettingsDialog(QDialog):
         c["hotkey"] = self.ptt_key.spec()
         c["result_hotkey"] = self.result_key.spec()
         c["exit_hotkey"] = self.exit_key.spec()
+        c["hold_mode"] = self.hold_check.isChecked()
 
         backend = self._current_backend()
         c["backend"] = backend

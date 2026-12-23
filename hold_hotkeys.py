@@ -1,0 +1,343 @@
+# -*- coding: utf-8 -*-
+"""
+Windows 低层键盘钩子：全热键「短按打字 / 长按语音」。
+
+为什么需要它：
+    pynput 的全局监听只能读、不能拦。若把空格或 Alt 设为热键，
+    按住说话时按键会照常传给微信等前台程序，敲出一串空格或误触快捷键。
+
+工作机制：
+    按下属于某个热键的键时先临时拦下，等待 hold_delay 秒：
+      - 期间松开，或又按了热键之外的键 -> 判为短按，原样补发给前台，不触发录音；
+      - 持续按住超过阈值            -> 判为长按，吞掉该键的后续事件并触发语音输入。
+    只拦截「刚好完成热键匹配」的那个键，其余按键零延迟放行，不影响正常打字。
+    程序自己模拟粘贴（Ctrl+V）注入的事件带 LLKHF_INJECTED 标志，直接放行，
+    避免自我触发。
+"""
+from __future__ import annotations
+
+import ctypes
+import threading
+import time
+from ctypes import wintypes
+from dataclasses import dataclass, field
+from typing import Callable, Optional
+
+# ---- 虚拟键码 -> 规范键名（与 settings_ui / daemon 的 spec 保持一致）----
+_VK_MODS = {
+    0x11: "ctrl", 0xA2: "ctrl", 0xA3: "ctrl",
+    0x10: "shift", 0xA0: "shift", 0xA1: "shift",
+    0x12: "alt", 0xA4: "alt", 0xA5: "alt",
+    0x5B: "cmd", 0x5C: "cmd",
+}
+_VK_SPECIAL = {
+    0x20: "space", 0x09: "tab", 0x0D: "enter", 0x08: "backspace",
+    0x2E: "delete", 0x2D: "insert", 0x25: "left", 0x26: "up",
+    0x27: "right", 0x28: "down", 0x24: "home", 0x23: "end",
+    0x21: "pageup", 0x22: "pagedown", 0x14: "caps_lock",
+    0x90: "num_lock", 0x91: "scroll_lock", 0x2C: "print_screen",
+}
+
+
+def vk_to_name(vk: int, scan: int = 0) -> Optional[str]:
+    """Windows 虚拟键码 -> 配置里的按键名；不认识的键返回 None。"""
+    if vk in _VK_MODS:
+        return _VK_MODS[vk]
+    if 0x70 <= vk <= 0x91:
+        return f"f{vk - 0x70 + 1}"
+    if 0x41 <= vk <= 0x5A:
+        return chr(vk).lower()
+    if 0x30 <= vk <= 0x39:
+        return chr(vk)
+    return _VK_SPECIAL.get(vk)
+
+
+def parse_hotkey(spec: Optional[str]) -> frozenset[str]:
+    if not spec:
+        return frozenset()
+    return frozenset(
+        p.strip().lower() for p in str(spec).lower().replace(" ", "").split("+") if p.strip()
+    )
+
+
+@dataclass
+class _Pending:
+    binding: frozenset[str]
+    mode: Optional[str]
+    is_exit: bool
+    intercepted: list[tuple[int, int, int, Optional[str]]] = field(default_factory=list)
+    timer: Optional[threading.Timer] = None
+
+
+class HoldHotkeys:
+    """长短按热键状态机 + Windows 低层钩子。接口与 daemon.PTTHotkeys 一致。"""
+
+    def __init__(self, on_start: Callable, on_stop: Callable, on_exit: Callable, cfg: dict):
+        self.on_start, self.on_stop, self.on_exit = on_start, on_stop, on_exit
+        self.ptt = parse_hotkey(cfg.get("hotkey"))
+        self.result_ptt = parse_hotkey(cfg.get("result_hotkey"))
+        self.exit = parse_hotkey(cfg.get("exit_hotkey"))
+        self.hold_delay = max(0.10, min(1.0, float(cfg.get("hold_delay", 0.20))))
+
+        self.bindings: list[tuple[frozenset[str], Optional[str]]] = []
+        if self.ptt:
+            self.bindings.append((self.ptt, None))
+        if self.result_ptt and self.result_ptt != self.ptt:
+            self.bindings.append((self.result_ptt, "result"))
+
+        self._lock = threading.RLock()
+        self.pressed: set[str] = set()
+        self._pending: Optional[_Pending] = None
+        self._replay_up: dict[Optional[str], tuple[int, int, int]] = {}
+        self.active = False
+        self.active_binding: Optional[frozenset[str]] = None
+        self.active_mode: Optional[str] = None
+        self.backend = None
+
+    # ---------- 补发被临时拦下的按键（仅 Windows 实际发送）----------
+    def _send_key(self, vk: int, scan: int, flags: int, up: bool) -> None:
+        try:
+            user32 = ctypes.windll.user32
+            user32.keybd_event.argtypes = [wintypes.BYTE, wintypes.BYTE,
+                                           wintypes.DWORD, ctypes.c_size_t]
+            user32.keybd_event.restype = None
+            ext = 0x0001 if (flags & 0x01) else 0  # LLKHF_EXTENDED
+            keyup = 0x0002 if up else 0            # KEYEVENTF_KEYUP
+            user32.keybd_event(vk & 0xFF, scan & 0xFF, ext | keyup, 0)
+        except Exception:
+            pass  # 非 Windows / 无桌面环境：测试时由外部替换本方法
+
+    # ---------- 状态机（可独立测试，不依赖 Win32）----------
+    def handle_key(self, vk: int, scan: int, is_up: bool,
+                   injected: bool = False, flags: int = 0) -> bool:
+        """返回 True 表示拦截该事件，不传给前台窗口。"""
+        if injected:
+            return False
+        with self._lock:
+            name = vk_to_name(vk, scan)
+            ev = (vk, scan, flags)
+
+            if is_up:
+                if name is not None:
+                    self.pressed.discard(name)
+                # 之前短按补发过 down，这里补发 up 并吞掉原始 up
+                if name in self._replay_up:
+                    r_vk, r_scan, r_flags = self._replay_up.pop(name)
+                    self._send_key(r_vk, r_scan, r_flags, True)
+                    return True
+                # 长按激活中：吞掉热键内按键的松开，最后一个松开时结束录音
+                if self.active:
+                    if (name in self.active_binding
+                            and not self.active_binding.issubset(self.pressed)):
+                        self.active = False
+                        self.active_binding = None
+                        self.active_mode = None
+                        self.on_stop()
+                    return True
+                # 等待长按判定中：热键全松开 -> 短按，补发 down+up
+                if self._pending is not None:
+                    if self._pending.binding.issubset(self.pressed):
+                        return True
+                    pending = self._pending
+                    self._cancel_pending()
+                    for r_vk, r_scan, r_flags, _ in pending.intercepted:
+                        self._send_key(r_vk, r_scan, r_flags, False)
+                        self._send_key(r_vk, r_scan, r_flags, True)
+                    return True
+                return False
+
+            # ---- keydown ----
+            if name is not None:
+                self.pressed.add(name)
+            if self.active:
+                return name in self.active_binding
+            if self._pending is not None:
+                if name is not None and name in self._pending.binding:
+                    return True  # 吞掉热键内的自动重复按下
+                # 按了热键之外的键：短按组合，补发被拦的 down，放行当前键
+                pending = self._pending
+                self._cancel_pending()
+                for r_vk, r_scan, r_flags, r_name in pending.intercepted:
+                    self._send_key(r_vk, r_scan, r_flags, False)
+                    self._replay_up[r_name] = (r_vk, r_scan, r_flags)
+                return False
+
+            matched = None
+            if self.exit and self.exit.issubset(self.pressed):
+                matched = (self.exit, None, True)
+            else:
+                for keys, mode in self.bindings:
+                    if keys.issubset(self.pressed):
+                        matched = (keys, mode, False)
+                        break
+            if matched is None:
+                return False
+            keys, mode, is_exit = matched
+            self._start_pending(keys, mode, is_exit, ev, name)
+            return True
+
+    def _start_pending(self, keys: frozenset[str], mode: Optional[str],
+                       is_exit: bool, ev: tuple[int, int, int], name: Optional[str]) -> None:
+        timer = threading.Timer(self.hold_delay, self._on_hold_timeout,
+                                args=(keys, mode, is_exit))
+        timer.daemon = True
+        self._pending = _Pending(
+            binding=keys, mode=mode, is_exit=is_exit,
+            intercepted=[(ev[0], ev[1], ev[2], name)], timer=timer,
+        )
+        timer.start()
+
+    def _cancel_pending(self) -> None:
+        p = self._pending
+        if p is None:
+            return
+        if p.timer is not None:
+            p.timer.cancel()
+        self._pending = None
+
+    def _on_hold_timeout(self, keys: frozenset[str], mode: Optional[str], is_exit: bool) -> None:
+        with self._lock:
+            p = self._pending
+            if p is None or p.binding != keys or p.is_exit != is_exit:
+                return
+            if not keys.issubset(self.pressed):
+                return
+            self._pending = None
+            if is_exit:
+                # 沿用激活态吞掉自动重复按键，避免长按期间反复触发退出
+                self.active = True
+                self.active_binding = keys
+                self.active_mode = None
+                self.on_exit()
+            else:
+                self.active = True
+                self.active_binding = keys
+                self.active_mode = mode
+                self.on_start()
+
+    def start(self):
+        self.backend = _WinHookBackend(self.handle_key)
+        self.backend.start()
+        return self.backend
+
+    def stop(self) -> None:
+        with self._lock:
+            self._cancel_pending()
+            self.pressed.clear()
+            self._replay_up.clear()
+            self.active = False
+            self.active_binding = None
+            self.active_mode = None
+        if self.backend is not None:
+            self.backend.stop()
+            self.backend = None
+
+
+# ------------------------------------------------------------------ Win32 钩子
+WH_KEYBOARD_LL = 13
+WM_KEYDOWN, WM_KEYUP = 0x0100, 0x0101
+WM_SYSKEYDOWN, WM_SYSKEYUP = 0x0104, 0x0105
+WM_QUIT = 0x0012
+LLKHF_INJECTED = 0x10
+
+
+class KBDLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [
+        ("vkCode", wintypes.DWORD),
+        ("scanCode", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", wintypes.WPARAM),
+    ]
+
+
+class _WinHookBackend:
+    """在独立线程安装 WH_KEYBOARD_LL 并跑消息循环，避免阻塞 Qt 主线程。"""
+
+    def __init__(self, handler: Callable):
+        self.handler = handler
+        self._thread: Optional[threading.Thread] = None
+        self._hook = None
+        self._proc = None
+        self._running = threading.Event()
+        self._installed = threading.Event()
+        self._error: Optional[Exception] = None
+
+    def start(self) -> None:
+        self._running.set()
+        self._thread = threading.Thread(target=self._run, daemon=True, name="PTTCalcKeyHook")
+        self._thread.start()
+        if not self._installed.wait(timeout=3):
+            raise RuntimeError("键盘钩子安装超时")
+        if self._error is not None:
+            raise self._error
+
+    def _run(self) -> None:
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        # 64 位 Windows 必须显式声明句柄/LRESULT 类型，否则会被默认 c_int 截断
+        user32.SetWindowsHookExW.argtypes = [ctypes.c_int, ctypes.c_void_p,
+                                             wintypes.HMODULE, wintypes.DWORD]
+        user32.SetWindowsHookExW.restype = wintypes.HHOOK
+        user32.CallNextHookEx.argtypes = [wintypes.HHOOK, ctypes.c_int,
+                                          wintypes.WPARAM, wintypes.LPARAM]
+        user32.CallNextHookEx.restype = wintypes.LRESULT
+        user32.UnhookWindowsHookEx.argtypes = [wintypes.HHOOK]
+        user32.UnhookWindowsHookEx.restype = wintypes.BOOL
+        user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND,
+                                       wintypes.UINT, wintypes.UINT]
+        user32.GetMessageW.restype = wintypes.LRESULT
+        kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+        kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+        HOOKPROC = ctypes.WINFUNCTYPE(wintypes.LRESULT, ctypes.c_int,
+                                      wintypes.WPARAM, wintypes.LPARAM)
+
+        def hook_proc(nCode, wParam, lParam):
+            if nCode >= 0 and wParam in (WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP):
+                try:
+                    data = ctypes.cast(lParam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+                    is_up = wParam in (WM_KEYUP, WM_SYSKEYUP)
+                    injected = bool(data.flags & LLKHF_INJECTED)
+                    if self.handler(data.vkCode, data.scanCode, is_up, injected, data.flags):
+                        return 1
+                except Exception:
+                    pass  # 钩子绝不能把异常抛给系统，否则可能影响键盘
+            return user32.CallNextHookEx(None, nCode, wParam, lParam)
+
+        try:
+            self._proc = HOOKPROC(hook_proc)
+            self._hook = user32.SetWindowsHookExW(
+                WH_KEYBOARD_LL, self._proc, kernel32.GetModuleHandleW(None), 0
+            )
+            if not self._hook:
+                raise OSError("SetWindowsHookExW 返回空句柄")
+        except Exception as e:
+            self._error = e
+            self._installed.set()
+            return
+
+        self._installed.set()
+        msg = wintypes.MSG()
+        while self._running.is_set():
+            ret = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+            if ret <= 0:
+                break
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+        if self._hook:
+            user32.UnhookWindowsHookEx(self._hook)
+            self._hook = None
+
+    def stop(self) -> None:
+        self._running.clear()
+        if self._thread is not None and self._thread.is_alive():
+            try:
+                post = ctypes.windll.user32.PostThreadMessageW
+                post.argtypes = [wintypes.DWORD, wintypes.UINT,
+                                 wintypes.WPARAM, wintypes.LPARAM]
+                post.restype = wintypes.BOOL
+                post(self._thread.ident, WM_QUIT, 0, 0)
+            except Exception:
+                pass
+            self._thread.join(timeout=2)
+        self._thread = None

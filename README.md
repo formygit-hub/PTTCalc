@@ -80,6 +80,7 @@ python3 daemon.py --foreground      # 前台调试，不显示托盘，日志打
 - **只出结果键（按住说话）**：独立热键，按住时始终只贴结果 `2`；留空即不启用。与主热键、退出键不能相同或互相包含。
 - **退出服务键**：可录制单键或组合键；留空即禁用。
 - 点击输入框后直接按键盘录制（Esc / Backspace 清空），兼容中文输入法。录制修饰键时直接松开即只录修饰键；继续按其他键则录成组合键。
+- **短按打字 / 长按语音（Windows 默认开启）**：所有热键统一区分长短按——短按（0.2 秒内松开）原样传给前台，照常打空格、`Alt+逗号` 等组合；长按不放才触发语音，期间拦下该键，不会在微信等输入框里敲出空格或误触快捷键。左右 Ctrl/Shift/Alt 统一识别。取消勾选「热键 → 短按打字 / 长按语音」可回退旧的立即触发模式。
 
 ### 模型
 - **识别后端**：自动挑选 / SenseVoice / Paraformer / X-ASR / Vosk / Whisper / Google。
@@ -101,6 +102,8 @@ python3 daemon.py --foreground      # 前台调试，不显示托盘，日志打
 | `hotkey` | `f2` | 语音输入热键（按 `mode` 贴回） |
 | `result_hotkey` | `""` | 只出结果热键，按住时强制 `result` 模式；空值禁用 |
 | `exit_hotkey` | `ctrl+alt+q` | 退出服务热键，空值禁用 |
+| `hold_mode` | `true` | Windows 长短按区分（短按打字 / 长按语音）；`false` 回退立即触发 |
+| `hold_delay` | `0.20` | 长按判定阈值（秒），范围 0.10–1.0 |
 | `backend` | `sensevoice` | `sensevoice`（默认）/ `auto` / `paraformer` / `xasr` / `vosk` / `whisper` / `google` |
 | `sherpa_model_dir` | `null` | 自定义 sherpa 模型目录 |
 | `num_threads` | `2` | sherpa-onnx CPU 推理线程 |
@@ -180,6 +183,7 @@ pyinstaller --noconfirm --clean PTTCalc.spec
 | 文件 | 作用 |
 |---|---|
 | `daemon.py` | 后台服务主程序：热键状态机、触发判定、纠错、求值、粘贴、设置应用与重启、自检 |
+| `hold_hotkeys.py` | Windows 低层键盘钩子：全热键短按打字 / 长按语音、拦截与补发 |
 | `settings_ui.py` | PyQt6 设置对话框（常规 / 热键 / 模型 / 自启动） |
 | `tray.py` | 系统托盘图标与右键菜单 |
 | `recognizer.py` | 识别后端：sherpa-onnx 系 / Vosk / Whisper / Google / 文本兜底 |

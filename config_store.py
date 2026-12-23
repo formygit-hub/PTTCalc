@@ -52,6 +52,8 @@ DEFAULTS: dict = {
     "hotkey": "f2",                 # 语音输入快捷键（按住说话，按 mode 贴回，默认列公式）
     "result_hotkey": "",           # 只出结果快捷键（按住说话，始终只贴结果；空=不启用）
     "exit_hotkey": "ctrl+alt+q",   # 退出服务热键，null/空 禁用
+    "hold_mode": True,             # Windows 长短按区分：短按原样打字，长按才触发语音且不敲键
+    "hold_delay": 0.20,            # 长按判定阈值（秒）
     "trigger": "计算",              # 触发命令词
     "strict_trigger": True,         # 只认触发词开头
     "trigger_aliases": [],          # 非严格模式补充别名，如 ["算一下", "帮我算"]
