@@ -55,7 +55,19 @@ _SPECIAL_KEYS = {
     Qt.Key.Key_ScrollLock: "scroll_lock",
     Qt.Key.Key_Print: "print_screen",
 }
-_MOD_KEYS = {Qt.Key.Key_Control, Qt.Key.Key_Shift, Qt.Key.Key_Alt, Qt.Key.Key_Meta}
+_MOD_KEY_NAMES = {
+    Qt.Key.Key_Control: "ctrl",
+    Qt.Key.Key_Shift: "shift",
+    Qt.Key.Key_Alt: "alt",
+    Qt.Key.Key_Meta: "cmd",
+}
+_MOD_KEY_LABELS = {"ctrl": "Ctrl", "shift": "Shift", "alt": "Alt", "cmd": "Win"}
+_MOD_FLAGS = (
+    ("ctrl", Qt.KeyboardModifier.ControlModifier),
+    ("shift", Qt.KeyboardModifier.ShiftModifier),
+    ("alt", Qt.KeyboardModifier.AltModifier),
+    ("cmd", Qt.KeyboardModifier.MetaModifier),
+)
 
 
 def spec_to_label(spec: Optional[str]) -> str:
@@ -79,9 +91,9 @@ def spec_to_label(spec: Optional[str]) -> str:
 
 
 def _key_event_to_spec(event: QKeyEvent) -> Optional[str]:
-    """QKeyEvent -> pynput spec；纯修饰键返回 None（等待后续组合键）。"""
+    """QKeyEvent -> pynput spec；纯修饰键返回 None（由 HotkeyEdit 松键逻辑处理）。"""
     key = event.key()
-    if key in _MOD_KEYS:
+    if key in _MOD_KEY_NAMES:
         return None
     if Qt.Key.Key_F1 <= key <= Qt.Key.Key_F35:
         name = f"f{key - Qt.Key.Key_F1 + 1}"
@@ -99,15 +111,7 @@ def _key_event_to_spec(event: QKeyEvent) -> Optional[str]:
             return None
 
     mods = event.modifiers()
-    parts = []
-    if mods & Qt.KeyboardModifier.ControlModifier:
-        parts.append("ctrl")
-    if mods & Qt.KeyboardModifier.ShiftModifier:
-        parts.append("shift")
-    if mods & Qt.KeyboardModifier.AltModifier:
-        parts.append("alt")
-    if mods & Qt.KeyboardModifier.MetaModifier:
-        parts.append("cmd")
+    parts = [n for n, flag in _MOD_FLAGS if mods & flag]
     parts.append(name)
     return "+".join(parts)
 
@@ -121,6 +125,9 @@ class HotkeyEdit(QLineEdit):
         super().__init__(parent)
         self._spec = ""
         self._recording = False
+        # 录制期间按下的修饰键：_pending_mods 累积总集合，_held_mods 跟踪仍按住的键
+        self._pending_mods: set[str] = set()
+        self._held_mods: set[str] = set()
         self.setReadOnly(True)
         self.setPlaceholderText("点击此处后按键盘录制…")
         # 关键：关闭输入法，避免中文输入状态下按键被 IME 吃掉
@@ -133,6 +140,8 @@ class HotkeyEdit(QLineEdit):
     def set_spec(self, spec: Optional[str]) -> None:
         self._spec = str(spec or "").strip().lower()
         self._recording = False
+        self._pending_mods.clear()
+        self._held_mods.clear()
         self.setText(spec_to_label(self._spec))
         self.setPlaceholderText("点击此处后按键盘录制…")
 
@@ -142,8 +151,19 @@ class HotkeyEdit(QLineEdit):
 
     def _begin_recording(self) -> None:
         self._recording = True
+        self._pending_mods.clear()
+        self._held_mods.clear()
         self.setText("")
         self.setPlaceholderText("请按下要录制的快捷键…（Esc 清空）")
+
+    def _finish(self, spec: str) -> None:
+        self._spec = spec
+        self._recording = False
+        self._pending_mods.clear()
+        self._held_mods.clear()
+        self.setText(spec_to_label(spec))
+        self.setPlaceholderText("点击此处后按键盘录制…")
+        self.specChanged.emit(spec)
 
     def mousePressEvent(self, event):
         self.setFocus(Qt.FocusReason.MouseFocusReason)
@@ -156,43 +176,49 @@ class HotkeyEdit(QLineEdit):
 
     def focusOutEvent(self, event):
         self._recording = False
+        self._pending_mods.clear()
+        self._held_mods.clear()
         self.setText(spec_to_label(self._spec))
         self.setPlaceholderText("点击此处后按键盘录制…")
         super().focusOutEvent(event)
 
     def keyPressEvent(self, event: QKeyEvent):
+        if not self._recording:
+            self._begin_recording()
         key = event.key()
-        if key == Qt.Key.Key_Escape:
+        if key in (Qt.Key.Key_Escape, Qt.Key.Key_Backspace, Qt.Key.Key_Delete):
+            self._pending_mods.clear()
+            self._held_mods.clear()
             self.clear_spec()
             return
-        if key in (Qt.Key.Key_Backspace, Qt.Key.Key_Delete):
-            self.clear_spec()
-            return
-        # 修饰键单独按下：提示继续按组合键，不结束录制
-        if key in _MOD_KEYS:
-            key_mod = {
-                Qt.Key.Key_Control: "Ctrl", Qt.Key.Key_Shift: "Shift",
-                Qt.Key.Key_Alt: "Alt", Qt.Key.Key_Meta: "Win",
-            }.get(key)
+        if key in _MOD_KEY_NAMES:
+            # 修饰键：既可作为组合键前缀，也可以松开即录成单个/纯修饰组合热键
             mods = event.modifiers()
-            held = [m for m, flag in (
-                ("Ctrl", Qt.KeyboardModifier.ControlModifier),
-                ("Shift", Qt.KeyboardModifier.ShiftModifier),
-                ("Alt", Qt.KeyboardModifier.AltModifier),
-                ("Win", Qt.KeyboardModifier.MetaModifier),
-            ) if mods & flag]
-            if key_mod and key_mod not in held:
-                held.append(key_mod)
-            self.setPlaceholderText("已按下 " + " + ".join(held) + "，继续按组合键…")
+            held = {n for n, flag in _MOD_FLAGS if mods & flag}
+            held.add(_MOD_KEY_NAMES[key])
+            self._pending_mods |= held
+            self._held_mods = held
+            label = " + ".join(_MOD_KEY_LABELS[n] for n in _MOD_ORDER if n in held)
+            self.setPlaceholderText(
+                f"已按下 {label}；直接松开即录制 {label}，或继续按其他键组成组合键…"
+            )
             return
         spec = _key_event_to_spec(event)
         if not spec:
             return
-        self._spec = spec
-        self._recording = False
-        self.setText(spec_to_label(spec))
-        self.setPlaceholderText("点击此处后按键盘录制…")
-        self.specChanged.emit(spec)
+        self._finish(spec)
+
+    def keyReleaseEvent(self, event: QKeyEvent):
+        name = _MOD_KEY_NAMES.get(event.key())
+        if self._recording and name and name in self._held_mods:
+            self._held_mods.discard(name)
+            # 所有修饰键都已松开且期间没有按其他键 -> 录成纯修饰键热键
+            if not self._held_mods and self._pending_mods:
+                spec = "+".join(n for n in _MOD_ORDER if n in self._pending_mods)
+                if spec:
+                    self._finish(spec)
+            return
+        super().keyReleaseEvent(event)
 
 
 class DownloadWorker(QThread):
@@ -319,7 +345,9 @@ class SettingsDialog(QDialog):
             "点击输入框后直接按键盘录制（Esc 或 Backspace 清空）。"
             "按住「语音输入键」按「常规」里的贴回内容输出（默认列公式 1+1=2）；"
             "按住「只出结果键」始终只贴结果 2，无需切换模式。"
-            "只出结果键留空即不启用；单键按住开始、松开结束，组合键按一下开始、再按结束。"
+            "只出结果键留空即不启用；支持单个功能键（如 F2、Ctrl、Shift）、"
+            "纯修饰键组合（如 Ctrl+Shift）和带普通键的组合（如 Ctrl+Space）："
+            "按住开始、松开结束；录制修饰键时直接松开即只录修饰键，继续按其他键则录组合键。"
         )
         note.setWordWrap(True)
         form.addRow(note)
@@ -519,10 +547,21 @@ class SettingsDialog(QDialog):
                   for name in ("hotkey", "result_hotkey", "exit_hotkey") if new_cfg[name]]
         for i in range(len(active)):
             for j in range(i + 1, len(active)):
-                if active[i][1] == active[j][1]:
+                a, b = active[i], active[j]
+                if a[1] == b[1]:
                     QMessageBox.warning(
                         self, "设置",
-                        f"{labels[active[i][0]]}与{labels[active[j][0]]}不能相同，请分别设置。",
+                        f"{labels[a[0]]}与{labels[b[0]]}不能相同，请分别设置。",
+                    )
+                    return
+                # 单个/纯修饰键热键可能是另一个热键的子集，会造成短键抢先触发
+                if a[1] < b[1] or b[1] < a[1]:
+                    short, long = (a, b) if a[1] < b[1] else (b, a)
+                    QMessageBox.warning(
+                        self, "设置",
+                        f"{labels[short[0]]}（{spec_to_label(new_cfg[short[0]])}）包含在"
+                        f"{labels[long[0]]}（{spec_to_label(new_cfg[long[0]])}）里，"
+                        "按住后者会先触发前者，请避免包含关系。",
                     )
                     return
         restart_keys = [k for k in RESTART_KEYS if self.cfg.get(k) != new_cfg.get(k)]

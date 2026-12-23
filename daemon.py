@@ -501,6 +501,21 @@ def selftest(cfg: dict) -> int:
     ok &= good
     print(f"  {'OK ' if good else 'FAIL'} 退出键不触发录音 -> {events}")
 
+    print("--- 单/纯修饰键热键 ---")
+    for spec, keys in [("ctrl", ["ctrl"]), ("shift", ["shift"]),
+                       ("ctrl+shift", ["ctrl", "shift"]), ("ctrl+alt", ["ctrl", "alt"])]:
+        events.clear()
+        hk_mod = PTTHotkeys(lambda: events.append("start"), lambda: events.append("stop"),
+                            lambda: events.append("exit"),
+                            dict(cfg, hotkey=spec, result_hotkey="", exit_hotkey=""))
+        for k in keys:
+            hk_mod.on_press(K(name=k))
+        for k in reversed(keys):
+            hk_mod.on_release(K(name=k))
+        good = events == ["start", "stop"]
+        ok &= good
+        print(f"  {'OK ' if good else 'FAIL'} {spec:12s} 按住/松开 -> {events}")
+
     print("--- 双热键输出模式 ---")
     events, modes = [], []
     hk2 = PTTHotkeys(lambda: (events.append("start"), modes.append(hk2.active_mode)),
