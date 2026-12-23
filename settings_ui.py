@@ -231,6 +231,11 @@ class HotkeyEdit(QLineEdit):
             if specific:
                 mods = {m for m in mods if m != specific.split("_")[0]}
                 mods.add(specific)
+                # Windows 按右 Alt(AltGr) 会附带一个虚拟 Ctrl，录制时剔除，
+                # 否则会录成 ctrl+alt_r+, 而运行时该虚拟 Ctrl 被识别为注入事件，导致匹配失败
+                if specific == "alt_r":
+                    mods.discard("ctrl")
+                    mods.discard("ctrl_l")
             self._pending_mods |= mods
             self._held_mods = mods
             label = " + ".join(_MOD_KEY_LABELS[n] for n in _MOD_ORDER if n in mods)
@@ -245,6 +250,10 @@ class HotkeyEdit(QLineEdit):
         for generic, flag in _MOD_FLAGS:
             if event.modifiers() & flag and not any(m.startswith(generic) for m in mods):
                 mods.add(generic)
+        if "alt_r" in mods:
+            # AltGr 的虚拟 Ctrl 不作为热键的一部分
+            mods.discard("ctrl")
+            mods.discard("ctrl_l")
         parts = [n for n in _MOD_ORDER if n in mods]
         parts.append(base_name)
         self._finish("+".join(parts))

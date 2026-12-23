@@ -181,7 +181,7 @@ def norm_key(key) -> str:
         return {
             "ctrl_l": "ctrl_l", "ctrl_r": "ctrl_r",
             "shift_l": "shift_l", "shift_r": "shift_r",
-            "alt_l": "alt_l", "alt_r": "alt_r",
+            "alt_l": "alt_l", "alt_r": "alt_r", "alt_gr": "alt_r",
             "cmd_l": "cmd_l", "cmd_r": "cmd_r",
             "win_l": "cmd_l", "win_r": "cmd_r",
         }.get(name, name)
@@ -377,10 +377,12 @@ class Daemon:
                              self.hotkeys.hold_delay)
                 return
             except Exception as e:
-                logging.warning("长短按热键不可用，回退普通监听：%s: %s",
-                                type(e).__name__, e)
+                logging.error("长短按热键不可用，回退普通监听（热键可能无法拦截输入）：%s: %s",
+                              type(e).__name__, e)
                 if self.hotkeys:
                     self.hotkeys.stop()
+                if getattr(self, "tray", None):
+                    self.tray.show_message("PTTCalc", "键盘拦截钩子启动失败，快捷键可能输入标点，请查看日志")
         self.hotkeys = PTTHotkeys(self._start, self._stop, self._exit, self.cfg)
         try:
             self.listener = self.hotkeys.start()
@@ -631,6 +633,41 @@ def selftest(cfg: dict) -> int:
     good = events == ["exit", "stop"]
     ok &= good
     print(f"  {'OK ' if good else 'FAIL'} 右 Alt+斜杠 -> 退出，events={events}")
+    # 历史配置把 AltGr 虚拟 Ctrl 一并录进来（ctrl+alt_r+,）：仍匹配且不输入逗号
+    events.clear(); sent.clear()
+    hh_legacy = hold_hotkeys.HoldHotkeys(lambda: events.append("start"),
+                                         lambda: events.append("stop"),
+                                         lambda: events.append("exit"),
+                                         dict(cfg, hotkey="ctrl+alt_r+,", result_hotkey="",
+                                              exit_hotkey="", hold_delay=0.15))
+    hh_legacy._send_key = lambda vk, scan, flags, up: sent.append((vk, up))
+    hh_legacy.handle_key(0xA2, 0, False, True, 0x10)  # AltGr 注入左 Ctrl
+    hh_legacy.handle_key(VK_RMENU, 0x38, False, False, 0)
+    c1 = hh_legacy.handle_key(VK_COMMA, 0x33, False, False, 0)
+    c2 = hh_legacy.handle_key(VK_COMMA, 0x33, False, False, 0)  # 自动重复
+    c3 = hh_legacy.handle_key(VK_COMMA, 0x33, True, False, 0)
+    hh_legacy.handle_key(VK_RMENU, 0x38, True, False, 0)
+    hh_legacy.handle_key(0xA2, 0, True, False, 0x10)
+    good = c1 and c2 and c3 and events == ["start", "stop"] and not sent
+    ok &= good
+    print(f"  {'OK ' if good else 'FAIL'} AltGr 虚拟 Ctrl 历史配置 -> 仍拦截逗号，events={events}")
+    hh_legacy.stop()
+    # 低层钩子把右 Alt 报成通用 VK_MENU + 扩展标志时，也能正确识别
+    events.clear(); sent.clear()
+    hh_vk = hold_hotkeys.HoldHotkeys(lambda: events.append("start"),
+                                     lambda: events.append("stop"),
+                                     lambda: events.append("exit"),
+                                     dict(cfg, hotkey="alt_r+,", result_hotkey="",
+                                          exit_hotkey="", hold_delay=0.15))
+    hh_vk._send_key = lambda vk, scan, flags, up: sent.append((vk, up))
+    hh_vk.handle_key(VK_MENU, 0x38, False, False, 0x01)
+    c1 = hh_vk.handle_key(VK_COMMA, 0x33, False, False, 0)
+    c2 = hh_vk.handle_key(VK_COMMA, 0x33, True, False, 0)
+    hh_vk.handle_key(VK_MENU, 0x38, True, False, 0x01)
+    good = c1 and c2 and events == ["start", "stop"] and not sent
+    ok &= good
+    print(f"  {'OK ' if good else 'FAIL'} VK_MENU+扩展标志 -> 识别为右 Alt，events={events}")
+    hh_vk.stop()
     hh_alt.stop()
     hh.stop()
 

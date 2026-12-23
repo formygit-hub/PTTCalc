@@ -25,6 +25,8 @@ from typing import Callable, Optional
 
 # ---- 虚拟键码 -> 规范键名（与 settings_ui / daemon 的 spec 保持一致）----
 # 功能键严格区分左右；裸名仅用于兼容旧配置（0x11/0x10/0x12 通用键）
+LLKHF_EXTENDED = 0x01
+LLKHF_INJECTED = 0x10
 _GENERIC_MODS = ("ctrl", "shift", "alt", "cmd")
 _ALL_MODS = frozenset(
     _GENERIC_MODS + tuple(f"{m}_{s}" for m in _GENERIC_MODS for s in ("l", "r"))
@@ -47,8 +49,19 @@ _VK_SPECIAL = {
 }
 
 
-def vk_to_name(vk: int, scan: int = 0) -> Optional[str]:
-    """Windows 虚拟键码 -> 配置里的按键名；不认识的键返回 None。"""
+def vk_to_name(vk: int, scan: int = 0, flags: int = 0) -> Optional[str]:
+    """Windows 虚拟键码 -> 配置里的按键名；严格区分左右修饰键。
+
+    低层键盘钩子对左右修饰键可能报专用键码（0xA4/0xA5），也可能报通用键码
+    （0x10/0x11/0x12）+ 扩展标志/扫描码，这里统一归一化，避免右 Alt 匹配失败。
+    """
+    extended = bool(flags & LLKHF_EXTENDED)
+    if vk == 0x12:  # VK_MENU：左右 Alt 扫描码同为 0x38，靠扩展标志区分
+        return "alt_r" if extended else "alt_l"
+    if vk == 0x10:  # VK_SHIFT
+        return "shift_r" if (scan == 0x36 or (extended and scan != 0x2A)) else "shift_l"
+    if vk == 0x11:  # VK_CONTROL
+        return "ctrl_r" if extended else "ctrl_l"
     if vk in _VK_MODS:
         return _VK_MODS[vk]
     if 0x70 <= vk <= 0x91:
@@ -60,6 +73,31 @@ def vk_to_name(vk: int, scan: int = 0) -> Optional[str]:
     return _VK_SPECIAL.get(vk)
 
 
+def base_name(name: Optional[str]) -> Optional[str]:
+    """alt_r -> alt；非左右修饰键原样返回。"""
+    if not name:
+        return None
+    for mod in _GENERIC_MODS:
+        if name in (mod + "_l", mod + "_r"):
+            return mod
+    return name
+
+
+def key_in_binding(name: Optional[str], binding: frozenset[str]) -> bool:
+    """判断一个键是否属于某个热键绑定（兼容具体侧名与裸名两种写法）。"""
+    if name is None:
+        return False
+    return name in binding or base_name(name) in binding
+
+
+def pressed_names(name: Optional[str]) -> tuple[str, ...]:
+    """一个物理按键同时记录具体侧名与裸名，便于兼容旧格式配置。"""
+    if name is None:
+        return ()
+    b = base_name(name)
+    return (name, b) if b != name else (name,)
+
+
 def parse_hotkey(spec: Optional[str]) -> frozenset[str]:
     if not spec:
         return frozenset()
@@ -68,16 +106,36 @@ def parse_hotkey(spec: Optional[str]) -> frozenset[str]:
     )
 
 
-def expand_variants(keys: frozenset[str]) -> list[frozenset[str]]:
-    """旧配置里的裸修饰键（alt）兼容左右两侧；新配置 alt_r 只匹配右 Alt。"""
-    variants: list[frozenset[str]] = [frozenset(keys)]  # 保留裸名，兼容非 Win32 事件源
+def _expand_sides(keys: frozenset[str]) -> list[frozenset[str]]:
     expanded: list[frozenset[str]] = [frozenset()]
     for k in sorted(keys):
         if k in _GENERIC_MODS:
             expanded = [v | {k + "_l"} for v in expanded] + [v | {k + "_r"} for v in expanded]
         else:
             expanded = [v | {k} for v in expanded]
-    return variants + expanded
+    return expanded
+
+
+def expand_variants(keys: frozenset[str]) -> list[frozenset[str]]:
+    """裸修饰键兼容左右两侧；alt_r 严格只认右 Alt。
+
+    历史配置若把 AltGr 附带的虚拟 Ctrl 一并录进来（ctrl+alt_r+, 等），
+    额外生成剥离虚拟 Ctrl 后的变体，确保运行时能匹配，用户不必重录。
+    """
+    variants: list[frozenset[str]] = [frozenset(keys)]  # 保留裸名，兼容非 Win32 事件源
+    variants.extend(_expand_sides(keys))
+    if "alt_r" in keys and ({"ctrl", "ctrl_l"} & keys):
+        stripped = frozenset(k for k in keys if k not in ("ctrl", "ctrl_l"))
+        variants.append(stripped)
+        variants.extend(_expand_sides(stripped))
+    # 去重并保持顺序
+    seen: set[frozenset[str]] = set()
+    out: list[frozenset[str]] = []
+    for v in variants:
+        if v not in seen:
+            seen.add(v)
+            out.append(v)
+    return out
 
 
 @dataclass
@@ -138,12 +196,12 @@ class HoldHotkeys:
         if injected:
             return False
         with self._lock:
-            name = vk_to_name(vk, scan)
+            name = vk_to_name(vk, scan, flags)
             ev = (vk, scan, flags)
 
             if is_up:
-                if name is not None:
-                    self.pressed.discard(name)
+                for n in pressed_names(name):
+                    self.pressed.discard(n)
                 # 之前短按补发过 down，这里补发 up 并吞掉原始 up
                 if name in self._replay_up:
                     r_vk, r_scan, r_flags = self._replay_up.pop(name)
@@ -151,7 +209,7 @@ class HoldHotkeys:
                     return True
                 # 长按激活中：吞掉热键内按键的松开，最后一个松开时结束录音
                 if self.active:
-                    if (name in self.active_binding
+                    if (key_in_binding(name, self.active_binding)
                             and not self.active_binding.issubset(self.pressed)):
                         self.active = False
                         self.active_binding = None
@@ -171,12 +229,12 @@ class HoldHotkeys:
                 return False
 
             # ---- keydown ----
-            if name is not None:
-                self.pressed.add(name)
+            for n in pressed_names(name):
+                self.pressed.add(n)
             if self.active:
-                return name in self.active_binding
+                return key_in_binding(name, self.active_binding)
             if self._pending is not None:
-                if name is not None and name in self._pending.binding:
+                if key_in_binding(name, self._pending.binding):
                     return True  # 吞掉热键内的自动重复按下
                 # 按了热键之外的键：短按组合，补发被拦的 down，放行当前键
                 pending = self._pending
