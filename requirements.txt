@@ -1,0 +1,24 @@
+# 核心功能（解析 + 求值）零依赖，下面全部是可选增强。
+
+# === 界面与托盘（设置界面必需）===
+PyQt6>=6.5                  # 设置对话框 + 系统托盘
+
+# === 推荐：高精度离线中文识别（本次换模型用这一套）===
+sherpa-onnx>=1.13.0        # 本机离线，CPU 即可，无需 torch / transformers；2025-09 模型建议装最新 2.x
+sounddevice>=0.4.6         # 麦克风采集（依赖系统 PortAudio）
+numpy>=1.24                # 音频转 float32
+
+# === 后台服务必需 ===
+pynput>=1.7.6              # 全局热键 + 模拟 Ctrl/Cmd+V 贴回
+pyperclip>=1.8.2           # 剪贴板（含粘贴后还原）
+
+# === 可选后端 ===
+# vosk>=0.3.45             # backend=vosk，需另下 vosk-model-cn-0.22 大模型
+# faster-whisper>=1.2.1    # backend=whisper，large-v3-turbo，慢且吃内存
+# SpeechRecognition>=3.10   # backend=google 联网兜底
+
+# === 可选朗读（默认不用）===
+# pyttsx3>=2.90
+
+# === 打包成 Windows exe 时在打包环境额外安装 ===
+# pyinstaller>=6.0
