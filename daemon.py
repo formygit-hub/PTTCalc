@@ -198,9 +198,18 @@ class PTTHotkeys:
     def __init__(self, on_start: Callable, on_stop: Callable, on_exit: Callable, cfg: dict):
         self.on_start, self.on_stop, self.on_exit = on_start, on_stop, on_exit
         self.ptt = parse_hotkey(cfg.get("hotkey"))
+        self.result_ptt = parse_hotkey(cfg.get("result_hotkey"))
         self.exit = parse_hotkey(cfg.get("exit_hotkey"))
+        # 每个按住热键绑定一个模式覆盖：None=按 cfg["mode"]，"result"=只出结果
+        self.bindings: list[tuple[frozenset[str], Optional[str]]] = []
+        if self.ptt:
+            self.bindings.append((self.ptt, None))
+        if self.result_ptt and self.result_ptt != self.ptt:
+            self.bindings.append((self.result_ptt, "result"))
         self.pressed: set[str] = set()
         self.active = False
+        self.active_binding: Optional[frozenset[str]] = None
+        self.active_mode: Optional[str] = None
         self.listener = None
 
     def on_press(self, key):
@@ -208,18 +217,28 @@ class PTTHotkeys:
         self.pressed.add(k)
         if self.exit and self.exit.issubset(self.pressed):
             self.active = False
+            self.active_binding = None
+            self.active_mode = None
             self.pressed.clear()
             self.on_exit()
             return
-        if self.ptt and not self.active and self.ptt.issubset(self.pressed):
-            self.active = True
-            self.on_start()
+        if not self.active:
+            for keys, mode in self.bindings:
+                if keys.issubset(self.pressed):
+                    self.active = True
+                    self.active_binding = keys
+                    self.active_mode = mode
+                    self.on_start()
+                    break
 
     def on_release(self, key):
         k = norm_key(key)
         self.pressed.discard(k)
-        if self.active and not self.ptt.issubset(self.pressed):
+        if (self.active and self.active_binding is not None
+                and not self.active_binding.issubset(self.pressed)):
             self.active = False
+            self.active_binding = None
+            self.active_mode = None
             self.on_stop()
 
     def start(self):
@@ -248,6 +267,7 @@ class Daemon:
         self.hotkeys: Optional[PTTHotkeys] = None
         self.listener = None
         self.tray = None
+        self._pending_mode: Optional[str] = None
 
     def _log_setup(self):
         handlers = [logging.FileHandler(self.cfg["log_file"], encoding="utf-8")]
@@ -261,7 +281,9 @@ class Daemon:
 
     # 热键线程只投递事件，不做任何耗时动作
     def _start(self):
-        self.q.put("start")
+        # 读取当前按住的热键对应的贴回模式（主热键=None，结果键="result"）
+        mode = self.hotkeys.active_mode if self.hotkeys else None
+        self.q.put(("start", mode))
 
     def _stop(self):
         self.q.put("stop")
@@ -274,11 +296,12 @@ class Daemon:
             ev = self.q.get()
             if ev == "exit":
                 break
-            if ev == "start":
+            if isinstance(ev, tuple) and ev[0] == "start":
+                self._pending_mode = ev[1]
                 try:
                     # 后台模式不需要字幕回调，识别结果在 stop() 时一次性取出
                     self.rec.start(lambda t: None)
-                    logging.info("开始录音")
+                    logging.info("开始录音（模式=%s）", self._pending_mode or self.cfg.get("mode", "equation"))
                 except Exception as e:
                     logging.error("识别启动失败：%s: %s", type(e).__name__, e)
                     self.rec = TextRecognizer()  # 后续 stop 不炸
@@ -287,24 +310,29 @@ class Daemon:
                     text = self.rec.stop()
                 except Exception as e:
                     logging.error("识别结束失败：%s: %s", type(e).__name__, e)
+                    self._pending_mode = None
                     continue
-                self._handle(text)
+                self._handle(text, mode=self._pending_mode)
+                self._pending_mode = None
         self.running.clear()
 
-    def _handle(self, text: str):
+    def _handle(self, text: str, mode: Optional[str] = None):
         text = (text or "").strip()
         if not text:
             logging.info("识别为空，忽略")
             return
-        fixed = repair_calc_text(text, self.cfg)
+        cfg = dict(self.cfg)
+        if mode:
+            cfg["mode"] = mode  # 结果热键：只覆盖本次贴回模式，不改写用户配置
+        fixed = repair_calc_text(text, cfg)
         logging.info("识别：%s%s", text, f" -> 纠错：{fixed}" if fixed != text else "")
-        payload, reason = solve_payload(fixed, self.cfg, already_fixed=True)
+        payload, reason = solve_payload(fixed, cfg, already_fixed=True)
         if payload is None:
             logging.info("忽略：%s", reason)
             return  # 静默：不弹窗、不出声、不贴任何东西
-        ok, msg = paste_silently(payload, self.cfg)
+        ok, msg = paste_silently(payload, cfg)
         logging.info("%s -> %s（%s）", text, payload, msg if ok else f"失败：{msg}")
-        if self.cfg.get("speak_result") and payload:
+        if cfg.get("speak_result") and payload:
             from output import speak
             threading.Thread(target=speak, args=(payload,), daemon=True).start()
         if self.foreground:
@@ -313,8 +341,10 @@ class Daemon:
     # ---- 生命周期与重建 ----
     def start(self):
         self._log_setup()
-        logging.info("PTTCalc 启动 | 后端=%s | 热键=%s | 退出键=%s | 系统=%s",
-                     self.rec.name, self.cfg["hotkey"], self.cfg["exit_hotkey"], platform.system())
+        logging.info("PTTCalc 启动 | 后端=%s | 热键=%s | 结果键=%s | 退出键=%s | 系统=%s",
+                     self.rec.name, self.cfg["hotkey"],
+                     self.cfg.get("result_hotkey") or "(未启用)",
+                     self.cfg["exit_hotkey"], platform.system())
         if self.note:
             logging.warning(self.note)
         self._restart_hotkeys()
@@ -470,6 +500,22 @@ def selftest(cfg: dict) -> int:
     good = "exit" in events and "start" not in events
     ok &= good
     print(f"  {'OK ' if good else 'FAIL'} 退出键不触发录音 -> {events}")
+
+    print("--- 双热键输出模式 ---")
+    events, modes = [], []
+    hk2 = PTTHotkeys(lambda: (events.append("start"), modes.append(hk2.active_mode)),
+                     lambda: events.append("stop"),
+                     lambda: events.append("exit"),
+                     dict(cfg, hotkey="f2", result_hotkey="ctrl+f3", exit_hotkey="ctrl+alt+q"))
+    hk2.on_press(K(name="f2"))
+    hk2.on_release(K(name="f2"))
+    for k in [K(name="ctrl"), K(name="f3")]:
+        hk2.on_press(k)
+    hk2.on_release(K(name="f3"))
+    hk2.on_release(K(name="ctrl"))
+    good = events == ["start", "stop", "start", "stop"] and modes == [None, "result"]
+    ok &= good
+    print(f"  {'OK ' if good else 'FAIL'} f2=主模式 / ctrl+f3=只出结果 -> {events}, {modes}")
 
     print("--- 无剪贴板环境降级 ---")
     try:

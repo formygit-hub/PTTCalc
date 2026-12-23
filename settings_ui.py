@@ -26,7 +26,7 @@ import model_manager
 
 # 保存后需要重建热键监听 / 识别器才生效的项
 RESTART_KEYS = {
-    "hotkey", "exit_hotkey", "backend", "sherpa_model_dir", "vosk_model",
+    "hotkey", "result_hotkey", "exit_hotkey", "backend", "sherpa_model_dir", "vosk_model",
     "num_threads", "use_itn", "hotwords_file", "hotwords_score",
     "whisper_model", "whisper_compute_type", "whisper_prompt", "language",
 }
@@ -272,7 +272,10 @@ class SettingsDialog(QDialog):
         self.mode_box = QComboBox()
         for m in config_store.MODES:
             self.mode_box.addItem(config_store.MODE_LABELS[m], m)
-        form.addRow("贴回内容", self.mode_box)
+        form.addRow("贴回内容（主热键）", self.mode_box)
+        mode_note = QLabel("按住「语音输入键」按此模式贴回；按住「只出结果键」始终只贴结果。")
+        mode_note.setWordWrap(True)
+        form.addRow("", mode_note)
 
         self.trigger_edit = QLineEdit()
         self.trigger_edit.setPlaceholderText("计算")
@@ -304,14 +307,19 @@ class SettingsDialog(QDialog):
         form = QFormLayout(page)
 
         self.ptt_key = HotkeyEdit()
-        form.addRow("语音输入键（按住说话）", self.ptt_key)
+        form.addRow("语音输入键（列公式/主模式）", self.ptt_key)
+
+        self.result_key = HotkeyEdit()
+        form.addRow("只出结果键（按住说话）", self.result_key)
 
         self.exit_key = HotkeyEdit()
         form.addRow("退出服务键", self.exit_key)
 
         note = QLabel(
             "点击输入框后直接按键盘录制（Esc 或 Backspace 清空）。"
-            "单键如 F2：按住开始、松开结束；组合键如 Ctrl+Space：按一下开始、再按结束。"
+            "按住「语音输入键」按「常规」里的贴回内容输出（默认列公式 1+1=2）；"
+            "按住「只出结果键」始终只贴结果 2，无需切换模式。"
+            "只出结果键留空即不启用；单键按住开始、松开结束，组合键按一下开始、再按结束。"
         )
         note.setWordWrap(True)
         form.addRow(note)
@@ -387,6 +395,7 @@ class SettingsDialog(QDialog):
         self.digits_spin.setValue(int(c.get("digits", 10)))
 
         self.ptt_key.set_spec(c.get("hotkey"))
+        self.result_key.set_spec(c.get("result_hotkey"))
         self.exit_key.set_spec(c.get("exit_hotkey"))
 
         self.backend_box.setCurrentIndex(self.backend_box.findData(c["backend"]))
@@ -483,6 +492,7 @@ class SettingsDialog(QDialog):
         c["digits"] = self.digits_spin.value()
 
         c["hotkey"] = self.ptt_key.spec()
+        c["result_hotkey"] = self.result_key.spec()
         c["exit_hotkey"] = self.exit_key.spec()
 
         backend = self._current_backend()
@@ -504,11 +514,17 @@ class SettingsDialog(QDialog):
         if not new_cfg["hotkey"]:
             QMessageBox.warning(self, "设置", "语音输入快捷键不能为空。")
             return
-        ptt = new_cfg["hotkey"].replace(" ", "").lower()
-        exit_key = new_cfg["exit_hotkey"].replace(" ", "").lower()
-        if exit_key and ptt == exit_key:
-            QMessageBox.warning(self, "设置", "语音输入键与退出服务键不能相同，请分别设置。")
-            return
+        labels = {"hotkey": "语音输入键", "result_hotkey": "只出结果键", "exit_hotkey": "退出服务键"}
+        active = [(name, frozenset(new_cfg[name].replace(" ", "").lower().split("+")))
+                  for name in ("hotkey", "result_hotkey", "exit_hotkey") if new_cfg[name]]
+        for i in range(len(active)):
+            for j in range(i + 1, len(active)):
+                if active[i][1] == active[j][1]:
+                    QMessageBox.warning(
+                        self, "设置",
+                        f"{labels[active[i][0]]}与{labels[active[j][0]]}不能相同，请分别设置。",
+                    )
+                    return
         restart_keys = [k for k in RESTART_KEYS if self.cfg.get(k) != new_cfg.get(k)]
         self.saved.emit(new_cfg, restart_keys)
         self.accept()

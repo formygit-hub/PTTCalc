@@ -49,7 +49,8 @@ def default_config_path() -> str:
 DEFAULTS: dict = {
     # ---- 贴回与交互 ----
     "mode": "equation",             # equation | result | raw
-    "hotkey": "f2",                 # 语音输入快捷键（按住说话）
+    "hotkey": "f2",                 # 语音输入快捷键（按住说话，按 mode 贴回，默认列公式）
+    "result_hotkey": "",           # 只出结果快捷键（按住说话，始终只贴结果；空=不启用）
     "exit_hotkey": "ctrl+alt+q",   # 退出服务热键，null/空 禁用
     "trigger": "计算",              # 触发命令词
     "strict_trigger": True,         # 只认触发词开头
